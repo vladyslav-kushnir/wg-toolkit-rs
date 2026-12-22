@@ -194,14 +194,21 @@ const CONSUMABLES: [i64; 3] = [1531, 1019, 507];
 const DRAINING_TEXT: &str = "This server is draining: once your battle is over, you will move \
     to another one, and once you leave your training room, you will have to log in again.";
 
+/// What a player picking a training room's map that isn't played in training rooms is
+/// told, in a notification in their garage, the map or its mode refused. Our choice.
+const UNPLAYED_MAP_TEXT: &str = "This map or this game mode isn't played in training rooms \
+    on this server: pick another map, in standard battle.";
+
 /// How long a drained base app keeps running after it last switched a client to another
 /// base app: its switch is sent at its next poll, and sent again until acknowledged.
 /// Our choice.
 const SWITCH_LINGER: Duration = Duration::from_secs(2);
 
-/// The least time between two prebattle lists sent to a client. Our choice: each of the
-/// client's list requesters (its prebattle mode's, each mode selector's) asks again 5 s
-/// after any list it gets, so answering every request would multiply them each round.
+/// The least time between two prebattle lists sent to a client, a request sooner being
+/// answered once it is over. Our choice: each of the client's list requesters (its
+/// prebattle mode's, each mode selector's) asks again 5 s after any list it gets, so
+/// answering every request at once would multiply them each round. A requester asking
+/// gets a list, or waits for one forever.
 const PREBATTLE_LIST_INTERVAL: Duration = Duration::from_secs(1);
 
 
@@ -281,6 +288,9 @@ pub struct BaseThread {
     prebattle_of: HashMap<ClientKey, EntityId>,
     /// When each client was last sent a prebattle list, see [`PREBATTLE_LIST_INTERVAL`].
     prebattles_listed: HashMap<ClientKey, Instant>,
+    /// The prebattle list requests each client made too soon after its last list, one
+    /// per request id, answered once [`PREBATTLE_LIST_INTERVAL`] is over.
+    prebattle_lists_due: HashMap<ClientKey, Vec<PrebattleListRequest>>,
     /// The clients it asked the login app to place on another base app, draining, by the
     /// id of the request waiting for a reply, see [`Self::place`].
     placements: HashMap<u32, ClientKey>,
@@ -288,6 +298,18 @@ pub struct BaseThread {
     next_placement: u32,
     /// When it last switched a client to another base app, see [`SWITCH_LINGER`].
     last_switch: Option<Instant>,
+}
+
+/// A prebattle list request of a client answered later, see
+/// [`PREBATTLE_LIST_INTERVAL`].
+#[derive(Debug)]
+struct PrebattleListRequest {
+    /// The account it came from.
+    account: EntityKey<schema::Account>,
+    /// Its request id, which its answer goes to.
+    request_id: i16,
+    /// What it asks, see [`BaseThread::list_prebattles`].
+    args: Vec<i32>,
 }
 
 /// A client connected for a battle.
@@ -451,6 +473,7 @@ impl BaseThread {
             next_prebattle: 1,
             prebattle_of: HashMap::new(),
             prebattles_listed: HashMap::new(),
+            prebattle_lists_due: HashMap::new(),
             placements: HashMap::new(),
             next_placement: 0,
             last_switch: None,
@@ -490,6 +513,7 @@ impl BaseThread {
                 next_tick += TICK;
                 self.launch_battle();
                 self.battle_tick();
+                self.list_due_prebattles();
             }
 
             // Wait for packets until the next tick is due, no longer.
@@ -707,13 +731,11 @@ impl BaseThread {
     }
 
     /// Tell its players it drains, see [`DRAINING_TEXT`]: those in their garage with a
-    /// notification, those in a battle in its chat.
+    /// notification, those in a battle in its chat, see [`Battle::tell_server_message`],
+    /// or on their team's channel while it is made.
     fn tell_draining(&mut self) {
 
-        let notification_id = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(1, |since| since.as_millis() as i64);
-        let notification = draining_notification(notification_id);
+        let notification = popup_notification("Server draining", DRAINING_TEXT);
 
         for (client, &account) in &self.accounts {
             let res = self.app.entity(account)
@@ -725,16 +747,25 @@ impl BaseThread {
         }
 
         for (client, battle_client) in &self.battle_clients {
-            let Some(avatar) = battle_client.avatar else { continue };
-            let res = ChatReceiver::Avatar(avatar).server_message(
-                &mut self.app,
-                BattleChannel::Team,
-                DRAINING_TEXT,
-                false,
-            );
+
+            let res =
+                if let Some(battle) = self.battles.get(&battle_client.battle) {
+                    battle.tell_server_message(&mut self.app, *client, DRAINING_TEXT)
+                } else if let Some(avatar) = battle_client.avatar {
+                    ChatReceiver::Avatar(avatar).server_message(
+                        &mut self.app,
+                        BattleChannel::Team,
+                        DRAINING_TEXT,
+                        false,
+                    )
+                } else {
+                    continue;
+                };
+
             if let Err(e) = res {
                 warn!(%client, "Failed to tell a client the server drains: {e}");
             }
+
         }
 
     }
@@ -953,7 +984,15 @@ impl BaseThread {
                 continue;
             }
             
-            if let Err(e) = self.make_battle(id, gathering.map, gathering.gameplay, gathering.arrivals, gathering.lineup) {
+            let made = self.make_battle(
+                id,
+                gathering.map,
+                gathering.gameplay,
+                gathering.arrivals,
+                gathering.lineup,
+                gathering.bonus_type,
+            );
+            if let Err(e) = made {
                 warn!(battle = id, "Failed to make a battle: {e}");
             }
 
@@ -962,7 +1001,8 @@ impl BaseThread {
     }
 
     /// Make a battle for these clients, in a space of its own with its map of
-    /// [`Self::maps`], its space of this gameplay loaded, with this lineup.
+    /// [`Self::maps`], its space of this gameplay loaded, with this lineup, of this bonus
+    /// type.
     fn make_battle(
         &mut self,
         id: u32,
@@ -970,6 +1010,7 @@ impl BaseThread {
         gameplay: ArenaGameplay,
         arrivals: Vec<Arrival>,
         lineup: Lineup,
+        bonus_type: ArenaBonusType,
     ) -> io::Result<()> {
 
         let map_space = self.maps.space(map, gameplay)
@@ -1006,6 +1047,7 @@ impl BaseThread {
             options: self.battle_options.clone(),
             own_def,
             lineup,
+            bonus_type,
         };
 
         let clients = arrivals.len();
@@ -1156,6 +1198,7 @@ impl BaseThread {
         self.quit_battle(client);
         self.battle_clients.remove(&client);
         self.prebattles_listed.remove(&client);
+        self.prebattle_lists_due.remove(&client);
     }
 
     /// Take a client gone out of its prebattle, closing the prebattle if it was its
@@ -1747,28 +1790,39 @@ impl BaseThread {
             schema::AccountBase::DoCmdIntArr { request_id, cmd: CMD_REQ_PREBATTLES, args, .. } => {
                 self.list_prebattles(client, account, request_id, &args)?;
             }
+            // Refused on a map not played in training rooms, see `Self::training_map`.
             schema::AccountBase::AccountPrebattleCreateTraining { arena_type_id, round_length, opened, comment } => {
-                let settings = PrebattleSettings {
-                    arena_type_id,
-                    round_length,
-                    opened,
-                    comment,
-                    arena_voip: PrebattleArenaVoip::default(),
-                };
-                self.create_prebattle(client, account, PrebattleType::Training, settings)?;
+                if self.training_map(arena_type_id).is_some() {
+                    let settings = PrebattleSettings {
+                        arena_type_id,
+                        round_length,
+                        opened,
+                        comment,
+                        arena_voip: PrebattleArenaVoip::default(),
+                    };
+                    self.create_prebattle(client, account, PrebattleType::Training, settings)?;
+                } else {
+                    self.refuse_training_map(client, account, arena_type_id)?;
+                    self.app.entity(account)?.onPrebattleJoinFailure(PrebattleJoinFailure::CannotCreate as u8)?;
+                }
             }
             // `[prebattle id, cluster id, 0]`, never answered: the client is shown the
             // prebattle, or told why not.
             schema::AccountBase::DoCmdInt3 { cmd: CMD_PRB_JOIN, arg0: prebattle_id, .. } => {
                 self.join_prebattle(client, account, EntityId(prebattle_id as u32))?;
             }
-            // `[vehicle inventory id]`, the vehicle the client readies with in its room.
+            // `[vehicle inventory id]`, the vehicle the client readies with in its room,
+            // refused if it has none of that id, the observer's included: the client
+            // then shows its error, and turns its spectator switch back off.
             schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_READY, arg0: vehicle_id, .. } => {
-                let vehicle_descr = self.garage.vehicle(vehicle_id)
-                    .ok_or_else(|| invalid_data("Readying with no such vehicle"))?
-                    .compact_descr();
-                let command = PrebattleCommand::Ready { vehicle_id, vehicle_descr };
-                self.prebattle_command(client, account, request_id, command)?;
+                if let Some(vehicle) = self.garage.vehicle(vehicle_id) {
+                    let vehicle_descr = vehicle.compact_descr();
+                    let command = PrebattleCommand::Ready { vehicle_id, vehicle_descr };
+                    self.prebattle_command(client, account, request_id, command)?;
+                } else {
+                    info!(%client, vehicle_id, "Refused readying in a prebattle: no such vehicle");
+                    self.app.entity(account)?.onCmdResponse(request_id, RES_FAILURE, String::new())?;
+                }
             }
             schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_NOT_READY, .. } => {
                 self.prebattle_command(client, account, request_id, PrebattleCommand::NotReady)?;
@@ -1798,9 +1852,17 @@ impl BaseThread {
                 let command = PrebattleCommand::Kick { member: EntityId(member as u32) };
                 self.prebattle_command(client, account, request_id, command)?;
             }
+            // `[arena type id]`, refused on a map not played in training rooms, see
+            // `Self::training_map`.
             schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_CH_ARENA, arg0: arena_type_id, .. } => {
-                let change = PrebattleSettingChange::Arena(arena_type_id as i32);
-                self.prebattle_command(client, account, request_id, PrebattleCommand::ChangeSetting(change))?;
+                let arena_type_id = arena_type_id as i32;
+                if self.training_map(arena_type_id).is_some() {
+                    let change = PrebattleSettingChange::Arena(arena_type_id);
+                    self.prebattle_command(client, account, request_id, PrebattleCommand::ChangeSetting(change))?;
+                } else {
+                    self.refuse_training_map(client, account, arena_type_id)?;
+                    self.app.entity(account)?.onCmdResponse(request_id, RES_FAILURE, String::new())?;
+                }
             }
             schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_CH_ROUND, arg0: round_length, .. } => {
                 let change = PrebattleSettingChange::RoundLength(round_length as i32);
@@ -1905,17 +1967,56 @@ impl BaseThread {
     }
 
     /// The list of the prebattles of the kind the client asks, `[prebattle type, sort
-    /// key, idle only, first, last]`, which every list requester of the client gets: none
-    /// if it was just sent one, see [`PREBATTLE_LIST_INTERVAL`].
+    /// key, idle only, first, last]`, which every list requester of the client gets:
+    /// later if it was just sent one, see [`PREBATTLE_LIST_INTERVAL`].
     fn list_prebattles(&mut self, client: ClientKey, account: EntityKey<schema::Account>, request_id: i16, args: &[i32]) -> io::Result<()> {
 
         let just_listed = self.prebattles_listed.get(&client)
             .is_some_and(|listed| listed.elapsed() < PREBATTLE_LIST_INTERVAL);
         if just_listed {
-            debug!(%client, "Ignored a prebattle list request: just listed");
+            let due = self.prebattle_lists_due.entry(client).or_default();
+            due.retain(|request| request.request_id != request_id);
+            due.push(PrebattleListRequest { account, request_id, args: args.to_vec() });
+            debug!(%client, request_id, "Delayed a prebattle list request: just listed");
             return Ok(());
         }
+
         self.prebattles_listed.insert(client, Instant::now());
+        self.send_prebattle_list(client, account, request_id, args)
+
+    }
+
+    /// Answer the prebattle list requests delayed of each client whose
+    /// [`PREBATTLE_LIST_INTERVAL`] is over, see [`Self::list_prebattles`].
+    fn list_due_prebattles(&mut self) {
+
+        let due_clients = self.prebattle_lists_due.keys()
+            .copied()
+            .filter(|client| {
+                self.prebattles_listed.get(client)
+                    .is_none_or(|listed| listed.elapsed() >= PREBATTLE_LIST_INTERVAL)
+            })
+            .collect::<Vec<_>>();
+
+        for client in due_clients {
+
+            let Some(requests) = self.prebattle_lists_due.remove(&client) else { continue };
+            self.prebattles_listed.insert(client, Instant::now());
+
+            for request in requests {
+                let sent = self.send_prebattle_list(client, request.account, request.request_id, &request.args);
+                if let Err(e) = sent {
+                    warn!(%client, "Failed to list the prebattles: {e}");
+                }
+            }
+
+        }
+
+    }
+
+    /// Send the client the list of the prebattles of the kind it asks, see
+    /// [`Self::list_prebattles`].
+    fn send_prebattle_list(&mut self, client: ClientKey, account: EntityKey<schema::Account>, request_id: i16, args: &[i32]) -> io::Result<()> {
 
         let prebattle_type = args.first().copied().unwrap_or_default();
         let wanted_type = PrebattleType::from_wire(prebattle_type.into());
@@ -1932,6 +2033,22 @@ impl BaseThread {
         let data = account::compress(&list)?;
         self.stream(client, account, request_id, &data)
 
+    }
+
+    /// The map of a training room's arena type id, if played in training rooms: of a map
+    /// in their pool, in standard battle, the only gameplay its battles have.
+    fn training_map(&self, arena_type_id: i32) -> Option<MapId> {
+        self.maps.played(arena_type_id, MapModes::TRAINING)
+            .filter(|_| ArenaGameplay::of_arena_type(arena_type_id) == Some(ArenaGameplay::Ctf))
+    }
+
+    /// Refuse a training room's map to the client, not played in training rooms, see
+    /// [`Self::training_map`], telling it why in a notification, see
+    /// [`UNPLAYED_MAP_TEXT`].
+    fn refuse_training_map(&mut self, client: ClientKey, account: EntityKey<schema::Account>, arena_type_id: i32) -> io::Result<()> {
+        info!(%client, arena_type_id, "Refused a training room's map: not played in training rooms");
+        let notification = popup_notification("Map not available", UNPLAYED_MAP_TEXT);
+        self.app.entity(account)?.receiveNotification(notification)
     }
 
     /// A prebattle of this kind the client creates from its account, with the settings
@@ -2081,9 +2198,7 @@ impl BaseThread {
         let prebattle_type = prebattle.prebattle_type;
         let (players, lineup) = prebattle.lineup();
 
-        let arena_type_id = prebattle.settings.arena_type_id;
-        let gameplay_played = ArenaGameplay::of_arena_type(arena_type_id) == Some(ArenaGameplay::Ctf);
-        let played = self.maps.played(arena_type_id, MapModes::TRAINING).filter(|_| gameplay_played);
+        let played = self.training_map(prebattle.settings.arena_type_id);
         let map = played.unwrap_or_else(|| self.maps.draw(MapModes::TRAINING));
         if played.is_none() {
             let text = format!("The room's map or gameplay isn't played in training rooms here: the battle is on {}", self.maps.def(map).name);
@@ -2162,6 +2277,8 @@ impl BaseThread {
             battle.staged_rocket_call(app, client, call);
         } else if let Some((_, call)) = app.decode_component::<schema::RechargeableNitroControllerCell>(component, call) {
             battle.nitro_call(app, client, call);
+        } else if let Some((_, call)) = app.decode_component::<schema::PillboxSiegeComponentCell>(component, call) {
+            battle.pillbox_siege_call(app, client, call);
         } else if let Some((_, call)) = app.decode_component::<schema::SightPointerComponentCell>(component, call) {
             battle.scanner_call(app, client, call);
         } else if let Some((_, call)) = app.decode_component::<schema::TargetDesignatorControllerCell>(component, call) {
@@ -2567,15 +2684,21 @@ fn pickle_dict(entries: impl IntoIterator<Item = (&'static str, PickleValue)>) -
     PickleValue::Dict(entries.into_iter().map(|(key, value)| (PickleValue::Bytes(key.as_bytes().to_vec()), value)).collect())
 }
 
-/// The notification center's notification of this id telling a player its base app
-/// drains, see [`DRAINING_TEXT`]: a pop-up, kept in the center, as the client's WGNC 2.0
-/// parser (`gui.wgnc.xml`) reads it.
-fn draining_notification(notification_id: i64) -> String {
+/// A notification center's notification telling a player this, with this topic: a
+/// pop-up, kept in the center, as the client's WGNC 2.0 parser (`gui.wgnc.xml`) reads
+/// it. Its id is the time it is made at, in milliseconds.
+fn popup_notification(topic: &str, body: &str) -> String {
+
+    let notification_id = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(1, |since| since.as_millis() as i64);
+
     format!(
         "<notification><ver>2.0</ver><notification_id>{notification_id}</notification_id>\
-        <gui><popup><topic>Server draining</topic><body>{DRAINING_TEXT}</body>\
+        <gui><popup><topic>{topic}</topic><body>{body}</body>\
         <priority>high</priority></popup></gui></notification>"
     )
+
 }
 
 /// The random battle queue as a player sees it: this many players, waiting with
