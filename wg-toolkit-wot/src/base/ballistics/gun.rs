@@ -1102,6 +1102,21 @@ impl Gun {
         }
     }
 
+    /// It carries this many of each shell instead, in the order of `ammo`, a missing count
+    /// being none: as its vehicle's setup is switched before its battle fights, its gun not
+    /// loading yet. It then has the first shell it has some of loaded.
+    pub fn set_shell_counts(&mut self, counts: &[u32]) {
+
+        for (index, (_, count)) in self.ammo.iter_mut().enumerate() {
+            *count = counts.get(index).copied().unwrap_or(0);
+        }
+
+        let loaded = first_left(&self.ammo).unwrap_or(0);
+        self.loaded_shell = loaded;
+        self.next_shell = loaded;
+
+    }
+
     /// Each shell, how many are left of it, and how many of them are in the magazine:
     /// none without one, as captured, and only the loaded shell's with one.
     pub fn ammo_state(&self) -> impl Iterator<Item = (&ShotDef, u32, u32)> {
@@ -1526,6 +1541,33 @@ mod tests {
     fn filled(mut gun: Gun) -> Gun {
         gun.fill(0.0);
         gun
+    }
+
+    /// A setup switched before the battle fights gives the gun the new setup's shells, and
+    /// it loads the first it has some of.
+    #[test]
+    fn carries_the_shells_of_a_switched_setup() {
+
+        let mut gun = Gun::new(vec![(shell_of(1), 5), (shell_of(2), 3)], 10.0);
+        assert_eq!(loaded_ids(&gun), (1, 1));
+
+        gun.set_shell_counts(&[0, 4]);
+        assert_eq!(gun.ammo_state().map(|(_, count, _)| count).collect::<Vec<_>>(), [0, 4]);
+        assert_eq!(loaded_ids(&gun), (2, 2));
+
+        // A missing count is none, and a setup of no shells loads nothing in particular.
+        gun.set_shell_counts(&[7]);
+        assert_eq!(gun.ammo_state().map(|(_, count, _)| count).collect::<Vec<_>>(), [7, 0]);
+        assert_eq!(loaded_ids(&gun), (1, 1));
+
+        gun.set_shell_counts(&[]);
+        assert_eq!(gun.ammo_state().map(|(_, count, _)| count).collect::<Vec<_>>(), [0, 0]);
+
+        // Started loading, it fires what it carries.
+        gun.set_shell_counts(&[2, 0]);
+        let mut gun = filled(gun);
+        assert!(fire(&mut gun, 0.0).is_some());
+
     }
 
     #[test]

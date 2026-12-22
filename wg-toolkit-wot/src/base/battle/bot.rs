@@ -1,5 +1,5 @@
-//! The server driving a vehicle as a dev orders it in battle, with `/bot`, see [`Bot`]:
-//! it decides nothing itself. Without orders it stands where it spawned, holding fire.
+//! The server driving a vehicle on scripted opening orders or as a dev orders it with
+//! `/bot`, see [`Bot`]. Without orders it stands where it spawned, holding fire.
 //!
 //! Its orders:
 //! - where it drives: to a point, or along the battle's route, see [`BotTravel`], the
@@ -30,7 +30,7 @@ use std::fmt;
 
 use glam::{Vec3, Vec4};
 
-use crate::base::physics::{wrap_angle, GunAim, GunDispersion, MovementFlags, Vehicle, VehicleId, World};
+use crate::base::physics::{wrap_angle, GunDispersion, MovementFlags, Vehicle, VehicleId, World};
 use crate::base::debug::{self, DebugChannel, DebugPlace};
 use crate::game::collision::VehiclePart;
 use crate::base::TICK;
@@ -40,7 +40,7 @@ use crate::base::TICK;
 /// heading for the next point of its route: farther than its motor drops the points of
 /// its way, see [`WAY_ARRIVE`], not to circle round it. Our choice.
 const ARRIVE_RANGE: f32 = 6.0;
-/// How close the gun must point to its aim to fire, in radians, see
+/// How close a scripted shot's gun must point to its aim to fire, in radians. Our choice, see
 /// [`Turret::aim_error`](crate::base::physics::Turret::aim_error).
 const AIM_TOLERANCE: f32 = 0.002;
 /// How far from its aim the bot's shells may stray for it to fire, in metres: about half
@@ -205,25 +205,38 @@ impl Bot {
         self.fire.as_ref().and_then(|fire| fire.spot.vehicle())
     }
 
+    /// The scripted opponent, whose team spotting must be checked before firing.
+    pub fn opening_target(&self) -> Option<VehicleId> {
+        self.fire.as_ref()
+            .filter(|fire| fire.mode == BotFireMode::Opening)
+            .and_then(|fire| fire.spot.vehicle())
+    }
+
     // -- Its gun --
 
     /// Whether it fires its vehicle's gun now, unless stopped, as its fire order says,
-    /// see [`BotFireMode`]: its gun on its aim, see [`BotFire::aim`], its aim settled,
-    /// see [`Self::aimed`], and none of its `allies` in the way.
-    pub fn fires(&self, vehicle: &Vehicle, allies: &[BotAlly]) -> bool {
+    /// see [`BotFireMode`]: its aim settled, see [`Self::aimed`], and no `allies` in
+    /// the way. Scripted fire also requires a spotted target and a clear, aligned aim.
+    pub fn fires(&self, world: &World, id: VehicleId, allies: &[BotAlly], opening_spotted: bool) -> bool {
 
         let Some(fire) = self.fire.as_ref() else { return false };
         if self.stopped || fire.mode == BotFireMode::Hold {
             return false;
         }
-        // if vehicle.turret.aim_error(&vehicle.hull) >= AIM_TOLERANCE {
-        //     return false;
-        // }
-
-        let GunAim { position, dispersion, .. } = vehicle.turret.gun_aim(&vehicle.hull);
+        let vehicle = world.vehicle(id);
+        let gun = vehicle.turret.gun_aim(&vehicle.hull);
         let aim = fire.aimed_at();
-        Self::aimed(vehicle, dispersion, aim.distance(position))
-            && !allies.iter().any(|ally| ally.in_the_way(position, aim))
+        if fire.mode == BotFireMode::Opening {
+            if !opening_spotted || vehicle.turret.aim_error(&vehicle.hull) >= AIM_TOLERANCE {
+                return false;
+            }
+            if !world.sees(gun.position, aim) {
+                return false;
+            }
+        }
+
+        Self::aimed(vehicle, gun.dispersion, aim.distance(gun.position))
+            && !allies.iter().any(|ally| ally.in_the_way(gun.position, aim))
 
     }
 
@@ -354,6 +367,8 @@ pub enum BotSpot {
 /// When a bot fires at its [`BotFire`] spot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BotFireMode {
+    /// Repeated fire at the assigned opponent while spotted and in the open.
+    Opening,
     /// Each time its gun is loaded and on it.
     Repeat,
     /// Once, then it holds fire.
@@ -402,6 +417,7 @@ impl fmt::Display for BotFire {
     /// When it fires, and where.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mode = match self.mode {
+            BotFireMode::Opening => "opening fire",
             BotFireMode::Repeat => "fire",
             BotFireMode::Once => "fire once",
             BotFireMode::Hold => "aim",
@@ -654,4 +670,77 @@ fn gives_way(position: Vec3, yaw: f32, allies: &[BotAlly]) -> bool {
             && to.length() < GIVE_WAY_DISTANCE
             && wrap_angle(to.x.atan2(to.z) - yaw).abs() < GIVE_WAY_ANGLE
     })
+}
+
+#[cfg(test)]
+mod tests {
+
+    use std::sync::Arc;
+
+    use crate::base::physics::fixtures::{blocks, chieftain_aiming, chieftain_mobility, slope};
+
+    use super::*;
+
+    #[test]
+    fn opening_travel_waits_for_fighting_and_obeys_stop_and_clear() {
+
+        let mut world = World::new(Arc::new(slope(0.0)), None);
+        let id = world.add(Vehicle::new(
+            Vec3::ZERO,
+            Vec3::ZERO,
+            chieftain_mobility(),
+            chieftain_aiming(),
+        ));
+        let mut bot = Bot::default();
+        bot.set_travel(Some(BotTravel::Goto(Vec3::Z * 40.0)));
+
+        bot.drive(&mut world, id, &[], false);
+        assert!(world.vehicle(id).hull.flags.is_empty());
+        bot.drive(&mut world, id, &[], true);
+        assert!(world.vehicle(id).hull.flags.contains(MovementFlags::FORWARD));
+
+        bot.set_stopped(true);
+        bot.drive(&mut world, id, &[], true);
+        assert!(world.vehicle(id).hull.flags.is_empty());
+        bot.set_stopped(false);
+        bot.drive(&mut world, id, &[], true);
+        assert!(world.vehicle(id).hull.flags.contains(MovementFlags::FORWARD));
+
+        bot = Bot::default();
+        bot.drive(&mut world, id, &[], true);
+        assert!(world.vehicle(id).hull.flags.is_empty());
+
+    }
+
+    #[test]
+    fn opening_fire_requires_spotting_and_clear_sight() {
+
+        let wall = (Vec3::new(-5.0, 0.0, 9.0), Vec3::new(5.0, 6.0, 11.0));
+        for (space, clear) in [(slope(0.0), true), (blocks(&[wall]), false)] {
+
+            let mut world = World::new(Arc::new(space), None);
+            let id = world.add(Vehicle::new(
+                Vec3::ZERO,
+                Vec3::ZERO,
+                chieftain_mobility(),
+                chieftain_aiming(),
+            ));
+            let vehicle = world.vehicle(id);
+            let point = vehicle.turret.gun_aim(&vehicle.hull).position + Vec3::Z * 20.0;
+            let spot = BotSpot::Point(point);
+            let mut bot = Bot::default();
+
+            bot.set_fire(Some(BotFire::new(spot, BotFireMode::Opening)));
+            bot.drive(&mut world, id, &[], true);
+            assert!(!bot.fires(&world, id, &[], false));
+            assert_eq!(bot.fires(&world, id, &[], true), clear);
+
+            bot.set_fire(Some(BotFire::new(spot, BotFireMode::Repeat)));
+            bot.drive(&mut world, id, &[], true);
+            assert!(bot.fires(&world, id, &[], false));
+
+        }
+
+    }
+
 }

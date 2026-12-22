@@ -28,7 +28,7 @@
 //!   scanner      a vehicle's infrared scanner: deployed, scanning, cooling down
 //!   designator   a vehicle's laser target designator: deployed, on, cooling down
 //!   team_info    each team's info entity, and its designators' markers
-//!   bot          the server driving a vehicle as a dev orders it: where, at what
+//!   bot          the server driving a vehicle on scripted or dev orders: where, at what
 //!   shells       its shells in flight, and their tracers
 //!   hit          what a shell does to a vehicle, as the clients are told
 //!   areas        what broke of its destructibles, by chunk
@@ -84,6 +84,7 @@ use crate::base::ballistics::history::ShotTargetHistory;
 use crate::base::messenger::{self, BattleChannel, ChatReceiver};
 use crate::game::item_defs::{ShellKind, VehicleDef};
 use crate::game::arena_defs::ArenaGameplay;
+use crate::base::garage::setup_group::SetupGroup;
 use crate::base::garage::player::Player;
 use crate::base::map::{Map, MapId};
 use crate::game::schema;
@@ -109,8 +110,12 @@ use spawn::{TeamSpawn, TeamStart};
 const PACKED_XZ_SCALE: f32 = 0.007644442;
 
 /// The farthest a vehicle spots others, in metres on the ground plane, whatever its own
-/// view range: `VISIBILITY.MAX_RADIUS`. A bot fires at those it sees itself as far.
+/// view range: `VISIBILITY.MAX_RADIUS`.
 pub const VIEW_RANGE: f32 = 445.0;
+
+/// The fraction of the distance from its spawn to its assigned opponent's spawn a
+/// queue bot advances. Our choice: opposing bots stop short of each other.
+const BOT_OPENING_ADVANCE: f32 = 0.45;
 
 /// How long a battle waits for the clients switched into it to enter before it is made
 /// with those that did. Our choice: a client logs in again within a second or two.
@@ -346,7 +351,8 @@ impl Battle {
             let side = team.index();
             let at = spawns[side].next_start(loadout.class, terrain);
             let info_index = vehicles.len() as u32;
-            let vehicle = BattleVehicle::player(app, &mut world, *client, *avatar, space, loadout, player.clone(), team, at, info_index)?;
+            let season = map.def().camouflage_season;
+            let vehicle = BattleVehicle::player(app, &mut world, *client, *avatar, space, loadout, player.clone(), team, at, info_index, season)?;
 
             if team_sizes[side] == 0 {
                 let hull = &world.vehicle(vehicle.id).hull;
@@ -382,6 +388,7 @@ impl Battle {
         let own = own_def.as_ref()
             .zip(arrivals.first())
             .map(|(own_def, first)| (own_def, first.loadout.descr.as_slice()));
+        let scripted_opening = matches!(lineup, Lineup::Queue);
         let bots = lineup.into_bots(team_sizes, &options, own);
         for (index, LineupBot { team, name, vehicle_def, vehicle_descr }) in bots.into_iter().enumerate() {
             let at = spawns[team.index()].next_start(vehicle_def.class, terrain);
@@ -400,6 +407,9 @@ impl Battle {
             )?;
             info!(battle = id, entity_id = %bot.entity.id(), ?team, "Added a bot to the arena: {}, {}", bot.info.name, vehicle_def.name);
             vehicles.push(bot);
+        }
+        if scripted_opening {
+            Self::order_bot_opening(&mut vehicles, &world);
         }
 
         // Each team's info entity, its own clients' only, with the markers of its laser
@@ -461,6 +471,40 @@ impl Battle {
             running: false,
             start_loaded: options.start_loaded,
         })
+
+    }
+
+    /// Give queue bots a waypoint and a fixed opponent, pairing the sides by spawn
+    /// order and cycling through the smaller side if needed.
+    fn order_bot_opening(vehicles: &mut [BattleVehicle], world: &World) {
+
+        let teams = Team::ALL.map(|team| {
+            vehicles.iter()
+                .enumerate()
+                .filter(|(_, vehicle)| vehicle.team == team)
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>()
+        });
+
+        for team in Team::ALL {
+            let opponents = &teams[team.enemy().index()];
+            if opponents.is_empty() {
+                continue;
+            }
+
+            for (slot, &index) in teams[team.index()].iter().enumerate() {
+                let opponent = &vehicles[opponents[slot % opponents.len()]];
+                let spot = opponent.hull_spot();
+                let enemy_spawn = world.vehicle(opponent.id).hull.position;
+                let vehicle = &mut vehicles[index];
+                let spawn = world.vehicle(vehicle.id).hull.position;
+                if let Some(bot) = vehicle.as_bot_mut() {
+                    let goal = spawn.lerp(enemy_spawn, BOT_OPENING_ADVANCE);
+                    bot.set_travel(Some(BotTravel::Goto(goal)));
+                    bot.set_fire(Some(BotFire::new(spot, BotFireMode::Opening)));
+                }
+            }
+        }
 
     }
 
@@ -1020,7 +1064,7 @@ impl Battle {
     /// A cell method of its vehicle a client called. Its gun tracks a point given from
     /// where the client shows its vehicle, which is where it was [`view_delay`] ago, see
     /// [`ShotTargetHistory::position_at`].
-    pub fn vehicle_call(&mut self, app: &base::App, client: ClientKey, call: schema::VehicleCell) {
+    pub fn vehicle_call(&mut self, app: &mut base::App, client: ClientKey, call: schema::VehicleCell) {
 
         let now = self.game_time();
         let Some(own) = self.own(client) else {
@@ -1040,6 +1084,28 @@ impl Battle {
                 turret.track(seen + point);
             }
             schema::VehicleCell::StopTrackingWithGun { yaw, pitch } => hold_gun(client, self.world.vehicle_mut(id), yaw, pitch),
+            schema::VehicleCell::SwitchSetup { group_id, layout_idx } => self.switch_setup(app, client, own, group_id, layout_idx, now),
+        }
+
+    }
+
+    /// A client switches a group of its vehicle's setups to another setup, if the battle has
+    /// yet to fight, see [`BattleVehicle::switch_setup`].
+    fn switch_setup(&mut self, app: &mut base::App, client: ClientKey, own: usize, group_id: u8, layout_idx: u8, now: f64) {
+
+        let Some(group) = SetupGroup::from_wire(i64::from(group_id)) else {
+            info!(%client, group_id, "Ignored a setup switch: not a group of setups");
+            return;
+        };
+        if !self.period.preparing() {
+            info!(%client, group_id, layout_idx, "Refused a setup switch: the battle is not preparing");
+            return;
+        }
+
+        match self.vehicles[own].switch_setup(app, group, usize::from(layout_idx), now) {
+            Ok(true) => info!(%client, ?group, layout_idx, "Switched a setup"),
+            Ok(false) => info!(%client, ?group, layout_idx, "Ignored a setup switch: the group or layout is unavailable"),
+            Err(e) => warn!(%client, ?group, layout_idx, "Failed to switch a setup: {e}"),
         }
 
     }
@@ -1457,13 +1523,7 @@ impl Battle {
             return Err(format!("{} is destroyed", vehicle.info.name));
         }
 
-        let [min, max] = vehicle.collision.parts[VehiclePart::Hull as usize].bounds;
-        Ok(BotSpot::Vehicle {
-            vehicle: vehicle.id,
-            part: VehiclePart::Hull,
-            local: (min + max) / 2.0,
-            hull_position: vehicle.collision.hull_position,
-        })
+        Ok(vehicle.hull_spot())
 
     }
 
@@ -1897,6 +1957,15 @@ impl Battle {
             }
 
             let allies = allies_of(vehicles, world, index);
+            let opening_spotted = vehicles[index].as_bot()
+                .and_then(Bot::opening_target)
+                .is_some_and(|target| {
+                    let team = vehicles[index].team;
+                    vehicles.iter().enumerate().any(|(other, vehicle)| {
+                        vehicle.id == target && vehicle.alive() && spotting.spotted(team, other, now)
+                    })
+                });
+
             let vehicle = &mut vehicles[index];
             vehicle.end_stun(app, id, world.vehicle_mut(vehicle.id), now)?;
             let driven = world.vehicle(vehicle.id);
@@ -1907,7 +1976,6 @@ impl Battle {
             }
             vehicle.show_gun_lock(app, driven)?;
 
-            vehicle.put_out_fire(app, id, now)?;
             vehicle.show_loaded(app, now)?;
 
             // What its gun fires on its own, else a bot's trigger pulled.
@@ -1916,7 +1984,7 @@ impl Battle {
             let mut shots = vehicle.gun.fire_due(now, &aim, locked);
             let mut pulled = false;
             if let (true, Driver::Bot(bot), false) = (shots.is_empty(), &mut vehicle.driver, locked) {
-                if bot.fires(driven, &allies) {
+                if bot.fires(world, vehicle.id, &allies, opening_spotted) {
                     shots.extend(vehicle.gun.fire(now, &aim));
                     pulled = !shots.is_empty();
                     if pulled {

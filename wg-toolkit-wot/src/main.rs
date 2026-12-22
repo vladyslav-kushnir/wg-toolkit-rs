@@ -551,6 +551,16 @@ pub struct BaseArgs {
     /// then queued goes into one battle.
     #[arg(long, default_value_t = 10)]
     pub queue_wait: u64,
+    /// Let the vehicles that have a post-progression tree switch between two setups of
+    /// their shells and consumables, and of their optional devices and battle boosters:
+    /// the client is told post-progression is on with these two features, each such
+    /// vehicle is given them, and the vehicles whose next ones of the tech tree the
+    /// account has all researched are elite, which the client needs to ask for a switch.
+    #[arg(long)]
+    pub setup_switching: bool,
+    /// Persist account progress, balances, stock and loadouts to this JSON file.
+    #[arg(long)]
+    pub state_file: Option<PathBuf>,
 }
 
 /// Parse a `--spawn` value, `<x>,<z>,<yaw>`.

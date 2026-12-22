@@ -12,6 +12,7 @@ use std::io;
 use wgtk::res::fs::ResFilesystem;
 use wgtk::pxml::{self, Element};
 
+use super::customization_catalog::CustomizationCatalog;
 use super::items::{IntCompactDescr, ItemType};
 use super::item_defs::{self, NATIONS};
 
@@ -38,7 +39,29 @@ const NO_NATION: u8 = 15;
 pub struct Price {
     /// `credits`, `gold`, `crystal`, `xp`, `freeXP` or `equipCoin`.
     pub currency: &'static str,
+    /// How much of the currency.
     pub amount: i64,
+}
+
+impl Price {
+
+    /// The price a definition gives, its `price` element, in credits unless the element
+    /// names another currency, `_xml.readPrice`'s. The element is a number holding the
+    /// marker of its currency, if any. None if the definition has no price.
+    pub fn read(def: &Element) -> Option<Self> {
+
+        let (amount, currency) = match def.get_child("price")? {
+            pxml::Value::Element(price) => (price.value.as_integer(), CURRENCIES.iter().copied().find(|&currency| price.get_child(currency).is_some())),
+            price => (price.as_integer(), None),
+        };
+
+        Some(Self {
+            currency: currency.unwrap_or("credits"),
+            amount: amount.unwrap_or(0),
+        })
+
+    }
+
 }
 
 /// The prices of every item, and the items not in the shop.
@@ -46,6 +69,9 @@ pub struct Price {
 pub struct ItemPrices {
     pub prices: Vec<(IntCompactDescr, Price)>,
     pub not_in_shop_descrs: Vec<IntCompactDescr>,
+    /// The customization items of the game, whose prices and shop state are in the lists
+    /// above.
+    pub customization: CustomizationCatalog,
 }
 
 impl ItemPrices {
@@ -130,23 +156,36 @@ impl ItemPrices {
             }
         }
 
+        prices.add_customization(CustomizationCatalog::load(fs)?);
+
         Ok(prices)
+
+    }
+
+    /// Add the prices of the customization items that have one, and those not in the shop,
+    /// and keep the catalogue.
+    fn add_customization(&mut self, catalog: CustomizationCatalog) {
+
+        for item in catalog.items() {
+
+            if let Some(price) = item.price() {
+                self.prices.push((item.descr(), price));
+            }
+            if item.not_in_shop() {
+                self.not_in_shop_descrs.push(item.descr());
+            }
+
+        }
+
+        self.customization = catalog;
 
     }
 
     /// Add an item from its definition, which prices it in credits unless it says
     /// otherwise, free if it says nothing.
     fn add(&mut self, compact_descr: IntCompactDescr, def: &Element) {
-        // The price is an element only to hold its currency's marker.
-        let (amount, currency) = match def.get_child("price") {
-            Some(pxml::Value::Element(price)) => (price.value.as_integer(), CURRENCIES.iter().copied().find(|&currency| price.get_child(currency).is_some())),
-            Some(price) => (price.as_integer(), None),
-            None => (None, None),
-        };
-        self.prices.push((compact_descr, Price {
-            currency: currency.unwrap_or("credits"),
-            amount: amount.unwrap_or(0),
-        }));
+        let free = Price { currency: "credits", amount: 0 };
+        self.prices.push((compact_descr, Price::read(def).unwrap_or(free)));
         if def.get_child_boolean("notInShop") == Some(true) {
             self.not_in_shop_descrs.push(compact_descr);
         }
@@ -163,4 +202,66 @@ fn elements(section: Option<&Element>) -> impl Iterator<Item = (&str, &Element)>
 /// named `shared`, with what the vehicle changes of them if anything.
 fn local(section: Option<&Element>) -> impl Iterator<Item = (&str, &Element)> {
     elements(section).filter(|(_, module)| module.value.as_string().map(str::trim) != Some("shared"))
+}
+
+
+#[cfg(test)]
+mod tests {
+
+    use super::*;
+
+    /// With the game's `res` directory in `WGT_RES_PATH`: the customization items are priced
+    /// like the others, by their own price or their price group's, and the ones the shop does
+    /// not sell are listed, whatever the other items' prices are.
+    #[test]
+    fn real_customization_prices() {
+
+        let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
+        let fs = ResFilesystem::new(res).unwrap();
+        let prices = ItemPrices::load(&fs).unwrap();
+
+        let price_of = |descr: IntCompactDescr| prices.prices.iter().find(|(item, _)| *item == descr).map(|(_, price)| *price);
+
+        // Paint 200 is in the "paints 20g" group, style 128 in "styles 750g notInShop".
+        let paint = IntCompactDescr { item_type: ItemType::Customization, nation: 1, id: 200 };
+        let style = IntCompactDescr { item_type: ItemType::Customization, nation: 4, id: 128 };
+        assert_eq!(price_of(paint), Some(Price { currency: "gold", amount: 20 }));
+        assert_eq!(price_of(style), Some(Price { currency: "gold", amount: 750 }));
+        assert!(!prices.not_in_shop_descrs.contains(&paint));
+        assert!(prices.not_in_shop_descrs.contains(&style));
+
+        // Every customization item of the game has a price, and the catalogue is kept.
+        let customization = prices.prices.iter().filter(|(descr, _)| descr.item_type == ItemType::Customization).count();
+        assert_eq!(customization, prices.customization.items().count());
+        assert!(customization > 5000);
+
+        // The vehicles, modules, shells, devices and equipment are still priced.
+        for item_type in [ItemType::Vehicle, ItemType::Gun, ItemType::Shell, ItemType::OptionalDevice, ItemType::Equipment] {
+            assert!(prices.prices.iter().any(|(descr, _)| descr.item_type == item_type), "no price of {item_type:?}");
+        }
+
+    }
+
+    /// A definition's `price` is read as the game reads it: credits unless it names another
+    /// currency, none if it has none.
+    #[test]
+    fn price_of_a_definition() {
+
+        let mut free = Element::new();
+        free.add_children("id", pxml::Value::Integer(1));
+        assert_eq!(Price::read(&free), None);
+
+        let mut credits = Element::new();
+        credits.add_children("price", pxml::Value::Integer(500));
+        assert_eq!(Price::read(&credits), Some(Price { currency: "credits", amount: 500 }));
+
+        let mut gold_price = Element::new();
+        gold_price.value = pxml::Value::Integer(20);
+        gold_price.add_children("gold", pxml::Value::String(String::new()));
+        let mut gold = Element::new();
+        gold.add_children("price", pxml::Value::Element(Box::new(gold_price)));
+        assert_eq!(Price::read(&gold), Some(Price { currency: "gold", amount: 20 }));
+
+    }
+
 }

@@ -90,8 +90,10 @@ entity_schema! {
             fn doCmdInt(request_id: i16, cmd: i16, arg: i64);
             fn doCmdInt2(request_id: i16, cmd: i16, arg0: i64, arg1: i64);
             fn doCmdInt3(request_id: i16, cmd: i16, arg0: i64, arg1: i64, arg2: i64);
+            fn doCmdInt4(request_id: i16, cmd: i16, arg0: i64, arg1: i64, arg2: i64, arg3: i64);
+            fn doCmdInt3Str(request_id: i16, cmd: i16, arg0: i64, arg1: i64, arg2: i64, arg: String);
             fn doCmdIntArr(request_id: i16, cmd: i16, args: Vec<i32>);
-            fn doCmdIntArrStrArr(request_id: i16, cmd: i16, ints: Vec<i64>, strings: Vec<String>);
+            fn doCmdIntArrStrArr(request_id: i16, cmd: i16, ints: Vec<i64>, strings: Vec<Bytes>);
             fn requestToken(request_id: u16, token_type: u8);
             fn accountPrebattle_createTraining(arena_type_id: i32, round_length: i32, opened: bool, comment: String);
             fn chatCommandFromClient(
@@ -265,6 +267,9 @@ entity_schema! {
         cell {
             fn trackRelativePointWithGun(point: Vec3);
             fn stopTrackingWithGun(yaw: f32, pitch: f32);
+            /// Switch a group of its setups, a `TankSetupGroupsId`, to the setup of this index,
+            /// before the battle fights: the client's prebattle setups call it.
+            fn switchSetup(group_id: u8, layout_idx: u8);
             health: i16,
             damageStickers: Vec<HitPoint>,
             gunAnglesPacked: u16,
@@ -1824,4 +1829,33 @@ script_dict! {
         /// `SPAWN_AVAILABLE_VEHICLE`s.
         pub vehicleSpawnList: Vec<Value>,
     }
+}
+
+#[cfg(test)]
+mod tests {
+
+    use std::net::SocketAddr;
+
+    use wgtk::res::fs::ResFilesystem;
+    use wgtk::script;
+
+    use super::*;
+
+    /// With the game's `res` directory in `WGT_RES_PATH`: every schema binds against the
+    /// game's entity definitions, the cell methods of the vehicle too, switchSetup
+    /// among them.
+    #[test]
+    fn real_schemas_bind() {
+
+        let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
+        let fs = ResFilesystem::new(res).unwrap();
+        let script = script::load(&fs).unwrap();
+
+        let addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        let mut app = base::App::new(addr, script).unwrap();
+
+        register(&mut app).unwrap();
+
+    }
+
 }

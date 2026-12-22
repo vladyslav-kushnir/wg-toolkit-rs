@@ -15,6 +15,41 @@ use crate::game::item_defs::NATIONS;
 use super::account;
 
 
+/// The shop's revision, `rev`: the client sends it with its purchases and sales, and is
+/// answered `RES_SHOP_DESYNC` when it differs. The one revision the shop ever has.
+pub const REVISION: i64 = 1;
+
+/// The fraction of an item's price it sells for, `sellPriceFactor`. Our choice.
+pub const SELL_PRICE_FACTOR: f64 = 0.5;
+
+/// How many credits a gold is worth in the price of the other items, customization items
+/// among them, `exchangeRate`: what they sell for. Our choice.
+pub const EXCHANGE_RATE: i64 = 400;
+
+/// How many credits a gold of the price of a shell or equipment is worth,
+/// `exchangeRateForShellsAndEqs`: what a gold item bought for credits costs, and what it
+/// sells for. Our choice.
+pub const EXCHANGE_RATE_FOR_SHELLS_AND_EQS: i64 = 400;
+
+/// What taking off an optional device that can't be costs, in gold, `paidRemovalCost`:
+/// also the cost of the trophy devices, `paidTrophyBasicRemovalCost` and
+/// `paidTrophyUpgradedRemovalCost`, and of the first level of modernized ones,
+/// `paidModernized1RemovalCost`. Our choice.
+pub const PAID_REMOVAL_GOLD: i64 = 10;
+
+/// What taking off a deluxe optional device costs, in crystal, `paidDeluxeRemovalCost`.
+/// Our choice.
+pub const PAID_DELUXE_REMOVAL_CRYSTAL: i64 = 200;
+
+/// What taking off a second level modernized optional device costs, in equipment coin,
+/// `paidModernized2RemovalCost`. Our choice.
+pub const PAID_MODERNIZED_2_REMOVAL_EQUIP_COIN: i64 = 50;
+
+/// What taking off a third level modernized optional device costs, in equipment coin,
+/// `paidModernized3RemovalCost`. Our choice.
+pub const PAID_MODERNIZED_3_REMOVAL_EQUIP_COIN: i64 = 100;
+
+
 /// The shop, as streamed.
 #[derive(Debug)]
 pub struct Shop {
@@ -46,7 +81,7 @@ fn shop(prices: &ItemPrices) -> Value {
     let not_in_shop = Value::Set(prices.not_in_shop_descrs.iter().map(|cd| Value::from(cd.to_int())).collect());
 
     wgtk::pickle!({
-        "rev": 1,
+        "rev": REVISION,
         "battlePassLevelCost": {"gold": 250},
         "berthsPrices": (16, 16, [300]),
         "camouflageCost": {0: (250, 1), 7: (25000, 0), 30: (100000, 0)},
@@ -66,8 +101,8 @@ fn shop(prices: &ItemPrices) -> Value {
             3: {"credits": 0, "gold": 0, "recertificationForm": 1, "xpReuseFraction": 1.0},
             4: {"credits": 100000, "gold": 0, "recertificationForm": 0, "xpReuseFraction": 1.0},
         },
-        "exchangeRate": 400,
-        "exchangeRateForShellsAndEqs": 400,
+        "exchangeRate": EXCHANGE_RATE,
+        "exchangeRateForShellsAndEqs": EXCHANGE_RATE_FOR_SHELLS_AND_EQS,
         "freeXPConversion": (25, 1),
         "freeXPToTManXPRate": 5,
         "goodies": {"goodies": {}, "notInShop": (empty_set()), "prices": {}},
@@ -91,13 +126,13 @@ fn shop(prices: &ItemPrices) -> Value {
             "vehiclesRentPrices": {},
             "vehiclesToSellForGold": (empty_set()),
         },
-        "paidDeluxeRemovalCost": {"crystal": 200},
-        "paidModernized1RemovalCost": {"gold": 10},
-        "paidModernized2RemovalCost": {"equipCoin": 50},
-        "paidModernized3RemovalCost": {"equipCoin": 100},
-        "paidRemovalCost": {"gold": 10},
-        "paidTrophyBasicRemovalCost": {"gold": 10},
-        "paidTrophyUpgradedRemovalCost": {"gold": 10},
+        "paidDeluxeRemovalCost": {"crystal": PAID_DELUXE_REMOVAL_CRYSTAL},
+        "paidModernized1RemovalCost": {"gold": PAID_REMOVAL_GOLD},
+        "paidModernized2RemovalCost": {"equipCoin": PAID_MODERNIZED_2_REMOVAL_EQUIP_COIN},
+        "paidModernized3RemovalCost": {"equipCoin": PAID_MODERNIZED_3_REMOVAL_EQUIP_COIN},
+        "paidRemovalCost": {"gold": PAID_REMOVAL_GOLD},
+        "paidTrophyBasicRemovalCost": {"gold": PAID_REMOVAL_GOLD},
+        "paidTrophyUpgradedRemovalCost": {"gold": PAID_REMOVAL_GOLD},
         "playerEmblemCost": {0: (15, 1), 7: (1500, 0), 30: (6000, 0)},
         "playerInscriptionCost": {"nations": {}, 0: (15, 1), 7: (1500, 0), 30: (6000, 0)},
         "premiumCost": {1: 250, 3: 650, 7: 1250, 14: 1800, 30: 2500, 90: 7500, 180: 13500, 360: 24000},
@@ -108,7 +143,7 @@ fn shop(prices: &ItemPrices) -> Value {
             },
             "vehicles": {"actionCooldown": 259200, "premiumDuration": 259200, "sellToRestoreFactor": 1.1},
         },
-        "sellPriceFactor": 0.5,
+        "sellPriceFactor": SELL_PRICE_FACTOR,
         "slotsPrices": (12, [("credits", 250000)]),
         "specialPrices": {},
         "spgRedesignFeatures": {"markTargetAreaEnabled": true, "stunEnabled": true},

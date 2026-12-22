@@ -17,6 +17,8 @@ use wgtk::pxml::{self, Element};
 
 use super::collision::{ArmorMaterial, CollisionModel, VehicleCollision};
 use super::items::{IntCompactDescr, ItemType, VehicleDescr};
+use super::supply_slot_def::SupplySlotDefs;
+use super::vehicle_slots::VehicleSlots;
 
 
 /// `HP_TO_WATTS`: an engine's power is given in horsepower.
@@ -118,6 +120,10 @@ pub struct VehicleDef {
     pub vision_def: VisionDef,
     /// The default modules' collision models.
     pub collision: Arc<VehicleCollision>,
+    /// Its level and tags, and the optional device, equipment and booster slots it has.
+    pub slots: VehicleSlots,
+    /// The name of its post-progression tree, postProgressionTree of its definition, if it has one: only the vehicles with a tree have post-progression, so setup switching.
+    pub post_progression_tree: Option<String>,
     /// Its siege mode, if it has one: a wheeled vehicle's fast one.
     pub siege_def: Option<SiegeDef>,
     /// Its rocket boosters, if it has some: a BZ-75's, tagged `rocketAcceleration`, or a
@@ -2299,12 +2305,13 @@ impl VehicleDef {
         let nation_id = NATIONS.iter().position(|n| *n == nation)
             .ok_or_else(|| invalid(format!("unknown nation {nation}")))? as u8;
 
-        let (dir, type_id, tags) = vehicle_dirs(fs, nation).into_iter()
+        let (dir, type_id, tags, level) = vehicle_dirs(fs, nation).into_iter()
             .find_map(|dir| {
                 let list = read_xml(fs, &format!("{dir}/list.xml")).ok()?;
                 let entry = list.get_child_element(name)?;
                 let tags = entry.get_child_string("tags").unwrap_or_default().to_string();
-                Some((dir, entry.get_child_integer("id")?, tags))
+                let level = entry.get_child_integer("level").and_then(|level| u8::try_from(level).ok()).unwrap_or(1);
+                Some((dir, entry.get_child_integer("id")?, tags, level))
             })
             .ok_or_else(|| invalid(format!("no vehicle {name} in {nation}")))?;
         let tags = tags.split_whitespace().collect::<Vec<_>>();
@@ -2475,6 +2482,14 @@ impl VehicleDef {
             .is_some_and(|mechanics| mechanics.get_child("supportWeapon").is_some());
         let secondary_gun_def = SecondaryGunDef::read(turret, &guns_components, &shot_files, &gun, support_weapon)?;
 
+        let slots = VehicleSlots::new(
+            nation_id,
+            level,
+            tags.iter().map(|tag| tag.to_string()).collect(),
+            &read_slot_ids(&vehicle, name)?,
+            &SupplySlotDefs::load(fs)?,
+        );
+
         let crew_roles = vehicle.get_child_element("crew")
             .into_iter()
             .flat_map(|crew| crew.iter_children_all())
@@ -2587,6 +2602,8 @@ impl VehicleDef {
             gun_prefab,
             vision_def,
             collision,
+            slots,
+            post_progression_tree: vehicle.get_child_string("postProgressionTree").map(|tree| tree.trim().to_string()),
             siege_def,
             rocket_acceleration_def,
             rechargeable_nitro_def,
@@ -3097,7 +3114,7 @@ impl<'a> ShotFiles<'a> {
 
 /// The name of the first module of a vehicle's section, its default one: `what` in the
 /// error the vehicle `name` has none.
-fn first_module(section: &Element, name: &str, what: &str) -> io::Result<String> {
+pub fn first_module(section: &Element, name: &str, what: &str) -> io::Result<String> {
     section.iter_children_all()
         .next()
         .map(|(module, _)| module.clone())
@@ -3671,7 +3688,7 @@ fn place_nodes<'a>(node: &'a Element, parent: Affine3A, placed: &mut HashMap<&'a
 /// extension's that has some, in name order, as `ExtensionsManager` finds them: a
 /// top-level directory with an `extension.xml`. An extension lists its vehicles in its
 /// own `list.xml`, and its components define their modules: story mode's do.
-fn vehicle_dirs(fs: &ResFilesystem, nation: &str) -> Vec<String> {
+pub fn vehicle_dirs(fs: &ResFilesystem, nation: &str) -> Vec<String> {
     let mut extensions = fs.read_dir("").into_iter().flatten()
         .filter_map(Result::ok)
         .filter(|entry| entry.stat().is_dir())
@@ -3694,6 +3711,25 @@ pub fn read_xml(fs: &ResFilesystem, path: &str) -> io::Result<Box<Element>> {
 
 pub fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// The ids of the supply slots a vehicle's definition lists, in its `supplySlots`
+/// (`readTupleOfInts`, `common/items/vehicles.py:2050`); none if it has none.
+fn read_slot_ids(vehicle: &Element, name: &str) -> io::Result<Vec<u16>> {
+
+    let ids = match vehicle.get_child("supplySlots") {
+        Some(pxml::Value::String(list)) => list.split_whitespace()
+            .map(|id| id.parse().ok())
+            .collect::<Option<Vec<u16>>>(),
+        Some(pxml::Value::Vector(list)) => list.iter()
+            .map(|id| (id.fract() == 0.0 && *id >= 0.0).then_some(*id as u16))
+            .collect(),
+        Some(single) => single.as_integer().and_then(|id| u16::try_from(id).ok()).map(|id| vec![id]),
+        None => Some(Vec::new()),
+    };
+
+    ids.ok_or_else(|| invalid(format!("{name} has supply slots that are not ids")))
+
 }
 
 

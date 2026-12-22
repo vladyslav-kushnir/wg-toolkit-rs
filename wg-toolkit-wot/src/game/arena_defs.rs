@@ -10,7 +10,11 @@ use wgtk::res::fs::ResFilesystem;
 use wgtk::pxml::Element;
 
 use super::item_defs::{invalid, read_xml};
+use super::season_type::SeasonType;
 
+
+/// The season of a map whose definition gives no `vehicleCamouflageKind`. Our choice.
+const DEFAULT_CAMOUFLAGE_SEASON: SeasonType = SeasonType::Summer;
 
 /// How far an arena type id's gameplay id is shifted above its map's geometry id, as the
 /// client's `ArenaType.parseTypeID` reads it.
@@ -51,6 +55,9 @@ pub struct ArenaTypeDef {
     /// Whether battles are on it only when asked for by name, `explicitRequestOnly`: the
     /// game's event maps, which its client doesn't offer for training rooms either.
     pub explicit_request_only: bool,
+    /// The season whose outfits its vehicles wear, from its `vehicleCamouflageKind`
+    /// (`fromArenaKind`, `common/items/components/c11n_constants.py:252-259`).
+    pub camouflage_season: SeasonType,
 }
 
 /// Where a team spawns.
@@ -132,6 +139,12 @@ impl ArenaTypeDef {
         // Not set, it is false, as the game's `_default_.xml` has it.
         let explicit_request_only = def.get_child_boolean("explicitRequestOnly").unwrap_or(false);
 
+        // The client refuses a map without one; the summer's is ours for the few maps whose
+        // file has none (those without standard battles say none either).
+        let camouflage_season = def.get_child_string("vehicleCamouflageKind")
+            .and_then(SeasonType::from_camouflage_kind)
+            .unwrap_or(DEFAULT_CAMOUFLAGE_SEASON);
+
         Ok(Some(Self {
             name: name.to_string(),
             type_id: geometry_id as i32,
@@ -139,6 +152,7 @@ impl ArenaTypeDef {
             bounds,
             spawns,
             explicit_request_only,
+            camouflage_season,
         }))
 
     }
@@ -172,5 +186,35 @@ fn read_spawn(def: &Element, team: &str) -> Option<Spawn> {
         });
 
     point.map(Spawn::Point).or_else(|| base.map(Spawn::Base))
+
+}
+
+#[cfg(test)]
+mod tests {
+
+    use super::*;
+
+    /// With the game's `res` directory in `WGT_RES_PATH`: each map's battle outfits are of
+    /// its `vehicleCamouflageKind`'s season.
+    #[test]
+    fn real_camouflage_seasons() {
+
+        let Ok(res) = std::env::var("WGT_RES_PATH") else { return };
+        let fs = ResFilesystem::new(res).unwrap();
+        let maps = ArenaTypeDef::load_all(&fs).unwrap();
+
+        for season in [SeasonType::Winter, SeasonType::Summer, SeasonType::Desert] {
+            assert!(maps.iter().any(|map| map.camouflage_season == season), "no map of {season:?}");
+        }
+        assert!(maps.iter().all(|map| map.camouflage_season != SeasonType::All));
+
+        // The configured map, Malinovka, is a summer one: its definition says `summer`.
+        let malinovka = maps.iter().find(|map| map.name == "02_malinovka").unwrap();
+        assert_eq!(malinovka.camouflage_season, SeasonType::Summer);
+
+        let ruinberg = maps.iter().find(|map| map.name == "08_ruinberg").unwrap();
+        assert_eq!(ruinberg.camouflage_season, SeasonType::Summer);
+
+    }
 
 }

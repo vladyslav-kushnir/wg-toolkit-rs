@@ -28,7 +28,7 @@ mod debug;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 use std::io;
@@ -51,11 +51,15 @@ use wgtk::app::base;
 use wgtk::pxml;
 
 use crate::game::account_commands::{
-    token_type, CMD_ADD_INT_USER_SETTINGS, CMD_DEQUEUE_FROM_BATTLE_QUEUE, CMD_ENQUEUE_IN_BATTLE_QUEUE, CMD_LOG_CLIENT_XMPP_EVENTS,
+    token_type, CMD_DEQUEUE_FROM_BATTLE_QUEUE, CMD_ENQUEUE_IN_BATTLE_QUEUE, CMD_LOG_CLIENT_XMPP_EVENTS,
     CMD_PRB_ASSIGN, CMD_PRB_CH_ARENA, CMD_PRB_CH_ARENAVOIP, CMD_PRB_CH_COMMENT, CMD_PRB_CH_ROUND, CMD_PRB_JOIN, CMD_PRB_KICK,
     CMD_PRB_LEAVE, CMD_PRB_NOT_READY, CMD_PRB_OPEN, CMD_PRB_READY, CMD_PRB_SWAP_TEAM, CMD_PRB_TEAM_NOT_READY, CMD_PRB_TEAM_READY,
     CMD_REQ_PREBATTLES, CMD_REQ_QUEUE_INFO, CMD_REQ_SERVER_STATS, CMD_RESET_SESSION_STAT, CMD_SET_ACTIVE_VEH_SEASON, CMD_SYNC_DATA,
-    CMD_SYNC_DOSSIERS, CMD_SYNC_SHOP, REQUEST_ID_NO_RESPONSE, RES_CACHE, RES_FAILURE, RES_STREAM, RES_SUCCESS,
+    CMD_SYNC_DOSSIERS, CMD_SYNC_SHOP, CMD_BUY_VEHICLE, CMD_UNLOCK, REQUEST_ID_NO_RESPONSE, RES_CACHE, RES_FAILURE, RES_STREAM,
+    CMD_SET_AND_FILL_LAYOUTS, CMD_EQUIP_SHELLS, CMD_VEH_SETTINGS, CMD_SELL_ITEM, CMD_BUY_ITEM, RES_SHOP_DESYNC, RES_SUCCESS,
+    CMD_EQUIP_OPT_DEVS_SEQUENCE, CMD_BUY_AND_EQUIP_ITEM, CMD_EQUIP_OPTDEV, CMD_EQUIP_EQS, RES_WRONG_ARGS,
+    CMD_TOGGLE_SWITCH_LAYOUT, CMD_SWITCH_LAYOUT, CMD_ADD_CUSTOMIZATION_ITEM, CMD_BUY_C11N_ITEMS, CMD_RESET_C11N_ITEMS_NOVELTY,
+    CMD_SELL_C11N_ITEMS, CMD_VEH_APPLY_OUTFIT,
 };
 use crate::game::item_defs::{
     self, AimingDef, BattleFuryDef, MagazineDef, MobilityDef, RechargeableNitroDef, RocketAccelerationDef,
@@ -67,6 +71,9 @@ use crate::game::items::{IntCompactDescr, TankmanDescr, VehicleDescr};
 use crate::game::collision::VehicleCollision;
 use crate::game::arena_defs::ArenaGameplay;
 use crate::game::item_prices::ItemPrices;
+use crate::game::season_type::SeasonType;
+use crate::game::tech_tree::TechTree;
+use crate::game::outfit::Outfit;
 use crate::game::schema;
 
 use prebattle::{
@@ -76,9 +83,27 @@ use prebattle::{
 use battle::{
     ArenaBonusType, ArenaGuiType, Arrival, Battle, BattleOptions, BattleSetup, Gathering, Lineup, Team,
 };
+use garage::grant_customization_request::GrantCustomizationRequest;
+use garage::sell_customization_request::SellCustomizationRequest;
+use garage::buy_customization_request::BuyCustomizationRequest;
+use garage::device_sequence_request::DeviceSequenceRequest;
+use garage::vehicle_setting_request::VehicleSettingRequest;
 use garage::contacts::{self, REQUEST_USERS_ROSTER_COMMAND};
+use garage::apply_outfit_request::ApplyOutfitRequest;
+use garage::buy_and_equip_request::BuyAndEquipRequest;
+use garage::toggle_switch_request::ToggleSwitchRequest;
+use garage::switch_layout_request::SwitchLayoutRequest;
+use garage::equipment_request::EquipmentRequest;
+use garage::purchase_request::PurchaseRequest;
+use garage::sell_item_request::SellItemRequest;
+use garage::buy_item_request::BuyItemRequest;
+use garage::device_request::DeviceRequest;
+use garage::layout_request::LayoutRequest;
+use garage::refusal::Refusal;
 use messenger::{BattleChannel, ChatReceiver};
 use garage::account::{self, Garage};
+use garage::state::AccountState;
+use garage::setup_group::SetupGroup;
 use map::{MapId, MapModes, MapRegistry};
 use garage::player::Player;
 use ballistics::gun::Gun;
@@ -91,6 +116,9 @@ pub use debug::DebugChannel;
 
 /// The tier of the battle.
 const BATTLE_LEVEL: i64 = 10;
+/// The server setting that turns post-progression on: its `SERVER_SETTINGS_KEY`. From
+/// decompiled source, `common/post_progression_common.py:13`.
+const POST_PROGRESSION_SETTINGS_KEY: &str = "vehicle_post_progression_config";
 /// How many players a player may report each day.
 const DENUNCIATIONS: i16 = 10;
 /// The avatar's `customizationDisplayType`, as captured.
@@ -153,8 +181,8 @@ const EXPLOSION_STEP: f32 = 0.05;
 const GROUND_EFFECT_MATERIAL: u8 = 0;
 
 /// The consumables of the captured battle (repair kit, first aid kit, fire
-/// extinguisher), by integer descriptor, which every vehicle gets until accounts have
-/// their own.
+/// extinguisher), by integer descriptor, which every bot gets: a player's vehicle carries
+/// those it was fitted with.
 const CONSUMABLES: [i64; 3] = [1531, 1019, 507];
 
 
@@ -344,8 +372,28 @@ impl BaseThread {
             "Set up the battles",
         );
         
-        let garage = Garage::new(&fs, &vehicles)
-            .map_err(|e| format!("Failed to create the account: {e}"))?;
+        let state = AccountState::load(args.state_file.as_deref())
+            .map_err(|e| format!("Failed to read the account's kept state: {e}"))?;
+
+        info!(state_file = ?args.state_file, "Set up the account's kept state");
+
+        let start = Instant::now();
+        let prices = ItemPrices::load(&fs)
+            .map_err(|e| format!("Failed to read the item prices: {e}"))?;
+
+        info!("Read the prices of {} items, {} not in the shop, in {:.1?}", prices.prices.len(), prices.not_in_shop_descrs.len(), start.elapsed());
+
+        let start = Instant::now();
+        let tech_tree = TechTree::load(&fs)
+            .map_err(|e| format!("Failed to read the tech tree: {e}"))?;
+
+        info!("Read the tech tree, which starts with {} vehicles, in {:.1?}", tech_tree.roots().len(), start.elapsed());
+
+        let garage = Garage::new(&fs, &vehicles, state, Arc::new(tech_tree), &prices)
+            .map_err(|e| format!("Failed to create the account: {e}"))?
+            .with_setup_switching(args.setup_switching);
+
+        info!(setup_switching = args.setup_switching, "Set up the vehicles' setups");
 
         for vehicle in &vehicles {
             info!(descr = ?vehicle.descr, ammo = ?vehicle.default_ammo(), magazine = ?vehicle.magazine_def, vision = ?vehicle.vision_def, "Gave the account a vehicle: {}", vehicle.name);
@@ -354,12 +402,6 @@ impl BaseThread {
         let required_version = required_version(&fs)
             .map_err(|e| format!("Failed to read the required client version: {e}"))?;
 
-        let start = Instant::now();
-        let prices = ItemPrices::load(&fs)
-            .map_err(|e| format!("Failed to read the item prices: {e}"))?;
-        
-        info!("Read the prices of {} items, {} not in the shop, in {:.1?}", prices.prices.len(), prices.not_in_shop_descrs.len(), start.elapsed());
-        
         let shop = Shop::new(&prices).map_err(|e| format!("Failed to encode the shop: {e}"))?;
 
         if !args.advertise.is_empty() {
@@ -816,22 +858,28 @@ impl BaseThread {
 
     }
 
-    /// The configuration of the vehicle of the given inventory id: its descriptor, crew
-    /// and setups from the account, the rest from the game's definitions.
+    /// The configuration of the vehicle of the given inventory id: its descriptor, crew,
+    /// shells and setups from the account, the rest from the game's definitions.
     fn vehicle_loadout(&self, vehicle_id: i64) -> io::Result<VehicleLoadout> {
         let vehicle = self.garage.vehicle(vehicle_id).ok_or_else(|| invalid_data("no such vehicle"))?;
         let def = VehicleDef::load_by_id(&self.fs, vehicle.descr.nation, vehicle.descr.type_id)?;
         info!(vehicle_id, "Read the battle vehicle: {}, {} health", def.name, def.max_health);
-        let ammo = def.default_ammo().into_iter().map(|(cd, count)| (cd.to_int(), count)).collect();
+        let ammo = vehicle.battle_ammo();
         Ok(VehicleLoadout {
-            descr: vehicle.descr.encode(),
+            descr: vehicle.compact_descr(),
             class: def.class,
             max_health: def.max_health,
             crew: vehicle.crew_descrs.iter().map(TankmanDescr::encode).collect(),
             setups: vehicle.setups(),
-            setup_indexes: wgtk::pickle!({}),
+            outfits: self.garage.vehicle_outfits(vehicle_id),
+            setup_indexes: vehicle.setups.layout_indexes().collect(),
+            setup_features: self.garage.battle_setup_features(vehicle),
+            disabled_switches: vehicle.setups.disabled_switches().to_vec(),
+            setup_ammo: vehicle.battle_setup_ammo(),
+            setup_consumables: vehicle.battle_setup_consumables(),
             mobility_def: def.mobility_def,
             ammo,
+            consumables: vehicle.battle_consumables(),
             shot_defs: def.shot_defs,
             aiming_def: def.aiming_def,
             magazine_def: def.magazine_def,
@@ -1208,7 +1256,7 @@ impl BaseThread {
             name: player.name.clone(),
             incarnationID: ACCOUNT_SESSIONS,
             requiredVersion_2420: self.required_version.clone(),
-            initialServerSettings: server_settings(),
+            initialServerSettings: server_settings(self.garage.setup_switching()),
         }
     }
 
@@ -1292,7 +1340,7 @@ impl BaseThread {
                     let ext = pickle_dict([("prevRev", PickleValue::from(revision)), ("rev", PickleValue::from(current))]);
                     self.app.entity(account)?.onCmdResponseExt(request_id, RES_SUCCESS, String::new(), Pickle(ext))?;
                 } else {
-                    let data = account::compress(&self.garage.data(current))?;
+                    let data = account::compress(&self.garage.data(current)?)?;
                     self.stream(client, account, request_id, &data)?;
                 }
                 
@@ -1304,11 +1352,188 @@ impl BaseThread {
                 let data = account::compress(&wgtk::pickle!((DOSSIERS_VERSION, [])))?;
                 self.stream(client, account, request_id, &data)?;
             }
-            // `[key, value, ...]` of the settings to set, kept by the client only for now.
-            schema::AccountBase::DoCmdIntArr { request_id, cmd: CMD_ADD_INT_USER_SETTINGS, args: settings, .. } => {
-                let settings = settings.chunks_exact(2).map(|pair| (PickleValue::from(pair[0]), PickleValue::from(pair[1])));
-                self.update(client, account, [("intUserSettings", PickleValue::Dict(settings.collect()))])?;
-                self.app.entity(account)?.onCmdResponse(request_id, RES_SUCCESS, String::new())?;
+            // `[vehicle, index of the item in its research, 0]`: research an item of a
+            // vehicle with its experience, then the free experience, `Stats.unlock`.
+            schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_UNLOCK, arg0: vehicle, arg1: unlock_index, .. } => {
+                match self.garage.research(vehicle, unlock_index)? {
+                    Ok(diff) => {
+                        self.update(client, account, diff)?;
+                        info!(%client, vehicle, unlock_index, "Researched an item");
+                        self.app.entity(account)?.onCmdResponse(request_id, RES_SUCCESS, String::new())?;
+                    }
+                    Err(refusal) => {
+                        info!(%client, vehicle, unlock_index, "Refused a research: {}", refusal.reason());
+                        self.app.entity(account)?.onCmdResponse(request_id, refusal.result(), String::new())?;
+                    }
+                }
+            }
+            // `[shop revision, vehicle, flags, crew cost type, rent package, layout size,
+            // layout...]`, `Shop.buyVehicle`: the flags and the crew cost are not used, as
+            // the vehicle comes with its shells and a full crew. A purchase's rent package
+            // is -1, `VehicleBuyer`'s `buyVehicle` call, a rent's its package's id.
+            schema::AccountBase::DoCmdIntArr { request_id, cmd: CMD_BUY_VEHICLE, args, .. } => {
+
+                let request = PurchaseRequest::from_args(&args)
+                    .ok_or_else(|| invalid_data("Missing the vehicle to buy"))?;
+                let vehicle = request.vehicle();
+
+                if request.rent() {
+                    info!(%client, vehicle, "Refused a vehicle rent: only purchases are handled");
+                    self.app.entity(account)?.onCmdResponse(request_id, RES_WRONG_ARGS, String::new())?;
+                    return Ok(());
+                }
+
+                match self.garage.buy_vehicle(&self.fs, vehicle)? {
+                    Ok(diff) => {
+                        self.update(client, account, diff)?;
+                        info!(%client, vehicle, "Bought a vehicle");
+                        self.app.entity(account)?.onCmdResponse(request_id, RES_SUCCESS, String::new())?;
+                    }
+                    Err(refusal) => {
+                        info!(%client, vehicle, "Refused a vehicle purchase: {}", refusal.reason());
+                        self.app.entity(account)?.onCmdResponse(request_id, refusal.result(), String::new())?;
+                    }
+                }
+
+            }
+            // `[shop revision, item, count, gold for credits]`, `Shop.buy`: items of the stock.
+            schema::AccountBase::DoCmdInt4 { request_id, cmd: CMD_BUY_ITEM, arg0: shop_revision, arg1: item, arg2: count, arg3: gold_for_credits } => {
+                let outcome = match BuyItemRequest::from_args(shop_revision, item, count, gold_for_credits) {
+                    Ok(request) => self.garage.buy_item(&request)?,
+                    Err(refusal) => Err(refusal),
+                };
+                self.answer_garage_request(client, account, request_id, "an item purchase", outcome)?;
+            }
+            // `[shop revision, item type, item, count]`, `Inventory.sell`: items of the stock.
+            schema::AccountBase::DoCmdInt4 { request_id, cmd: CMD_SELL_ITEM, arg0: shop_revision, arg1: item_type, arg2: item, arg3: count } => {
+                let outcome = match SellItemRequest::from_args(shop_revision, item_type, item, count) {
+                    Ok(request) => self.garage.sell_item(&request)?,
+                    Err(refusal) => Err(refusal),
+                };
+                self.answer_garage_request(client, account, request_id, "an item sale", outcome)?;
+            }
+            // `[vehicle, setting, is on, source]`, `Inventory.changeVehicleSetting`.
+            schema::AccountBase::DoCmdInt4 { request_id, cmd: CMD_VEH_SETTINGS, arg0: vehicle, arg1: setting, arg2: enabled, .. } => {
+                let request = VehicleSettingRequest::from_args(vehicle, setting, enabled);
+                let outcome = self.garage.change_vehicle_setting(&request)?;
+                self.answer_garage_request(client, account, request_id, "a vehicle setting change", outcome)?;
+            }
+            // `[vehicle, group, setup]`, `Inventory.changeVehicleSetupGroup`: a group of the
+            // vehicle's setups switched to another setup.
+            schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_SWITCH_LAYOUT, arg0: vehicle, arg1: group, arg2: layout } => {
+                let outcome = match SwitchLayoutRequest::from_args(vehicle, group, layout) {
+                    Ok(request) => self.garage.switch_layout(&request)?,
+                    Err(refusal) => Err(refusal),
+                };
+                self.answer_garage_request(client, account, request_id, "a setup switch", outcome)?;
+            }
+            // `[vehicle, group]`, `Inventory.switchPrebattleAmmoPanelAvailability`: whether a
+            // group of the vehicle's setups may be switched before a battle, toggled.
+            schema::AccountBase::DoCmdInt2 { request_id, cmd: CMD_TOGGLE_SWITCH_LAYOUT, arg0: vehicle, arg1: group } => {
+                let outcome = match ToggleSwitchRequest::from_args(vehicle, group) {
+                    Ok(request) => self.garage.toggle_switch_layout(&request)?,
+                    Err(refusal) => Err(refusal),
+                };
+                self.answer_garage_request(client, account, request_id, "a prebattle switch toggle", outcome)?;
+            }
+            // `[shop revision, vehicle, shells size, shells..., equipment type, equipment size,
+            // equipment...]`, `Inventory.setAndFillLayouts`: the shells the vehicle lacks are
+            // bought, those of the stock used first.
+            schema::AccountBase::DoCmdIntArr { request_id, cmd: CMD_SET_AND_FILL_LAYOUTS, args, .. } => {
+                let outcome = match LayoutRequest::from_set_and_fill_args(&args) {
+                    Ok(request) => self.garage.fill_layouts(&request)?,
+                    Err(refusal) => Err(refusal),
+                };
+                self.answer_garage_request(client, account, request_id, "a shells layout", outcome)?;
+            }
+            // `[vehicle, shell, count, ...]`, `Inventory.equipShells`: shells of the stock only.
+            schema::AccountBase::DoCmdIntArr { request_id, cmd: CMD_EQUIP_SHELLS, args, .. } => {
+                let outcome = match LayoutRequest::from_equip_shells_args(&args) {
+                    Ok(request) => self.garage.fill_layouts(&request)?,
+                    Err(refusal) => Err(refusal),
+                };
+                self.answer_garage_request(client, account, request_id, "a shells equip", outcome)?;
+            }
+            // `[vehicle, item, ...]`, `Inventory.equipEquipments`: the whole layout of the
+            // vehicle's consumables then its battle boosters, from the stock only.
+            schema::AccountBase::DoCmdIntArr { request_id, cmd: CMD_EQUIP_EQS, args, .. } => {
+                let outcome = match EquipmentRequest::from_args(&args) {
+                    Ok(request) => self.garage.equip_equipments(&request)?,
+                    Err(refusal) => Err(refusal),
+                };
+                self.answer_garage_request(client, account, request_id, "an equipment layout", outcome)?;
+            }
+            // `[shop revision, vehicle, device, slot, all setups, paid removal, demount kit]`,
+            // `Inventory.equipOptionalDevice`.
+            schema::AccountBase::DoCmdIntArr { request_id, cmd: CMD_EQUIP_OPTDEV, args, .. } => {
+                let outcome = match DeviceRequest::from_args(&args) {
+                    Ok(request) => self.garage.equip_optional_device(&request)?,
+                    Err(refusal) => Err(refusal),
+                };
+                self.answer_garage_request(client, account, request_id, "an optional device change", outcome)?;
+            }
+            // `[shop revision, vehicle, size, device, ...]`, `Inventory.equipOptDevsSequence`:
+            // the whole layout, the devices it lacks bought.
+            schema::AccountBase::DoCmdIntArr { request_id, cmd: CMD_EQUIP_OPT_DEVS_SEQUENCE, args, .. } => {
+                let outcome = match DeviceSequenceRequest::from_args(&args) {
+                    Ok(request) => self.garage.equip_opt_devs_sequence(&request)?,
+                    Err(refusal) => Err(refusal),
+                };
+                self.answer_garage_request(client, account, request_id, "an optional devices layout", outcome)?;
+            }
+            // `[shop revision, item, vehicle, slot, paid removal, gun]`, `Shop.buyAndEquipItem`:
+            // an equipment or an optional device.
+            schema::AccountBase::DoCmdIntArr { request_id, cmd: CMD_BUY_AND_EQUIP_ITEM, args, .. } => {
+                let outcome = match BuyAndEquipRequest::from_args(&args) {
+                    Ok(request) => self.garage.buy_and_equip_item(&request)?,
+                    Err(refusal) => Err(refusal),
+                };
+                self.answer_garage_request(client, account, request_id, "an item bought and fitted", outcome)?;
+            }
+            // `[shop revision, vehicle, season, season...]` and the outfit of each season, empty
+            // to clear it, `Shop.buyAndEquipOutfit`: what the outfits wear and the vehicle did
+            // not, the account's items first, is bought.
+            schema::AccountBase::DoCmdIntArrStrArr { request_id, cmd: CMD_VEH_APPLY_OUTFIT, ints, strings } => {
+                let outfits = strings.into_iter().map(|outfit| outfit.0).collect();
+                let outcome = match ApplyOutfitRequest::from_args(&ints, outfits) {
+                    Ok(request) => self.garage.apply_outfit(&request)?,
+                    Err(refusal) => Err(refusal),
+                };
+                self.answer_garage_request(client, account, request_id, "an outfit", outcome)?;
+            }
+            // `[shop revision, vehicle, item, count, item, count...]`, `Shop.buyCustomizations`.
+            schema::AccountBase::DoCmdIntArr { request_id, cmd: CMD_BUY_C11N_ITEMS, args, .. } => {
+                let outcome = match BuyCustomizationRequest::from_args(&args) {
+                    Ok(request) => self.garage.buy_customizations(&request)?,
+                    Err(refusal) => Err(refusal),
+                };
+                self.answer_garage_request(client, account, request_id, "a customization purchase", outcome)?;
+            }
+            // `[shop revision, item, count, vehicle type]`, `Shop.sellCustomizations`: answered with
+            // how many were sold, which the client reads in `ext['count']`.
+            schema::AccountBase::DoCmdInt4 { request_id, cmd: CMD_SELL_C11N_ITEMS, arg1: item, arg2: count, arg3: vehicle, .. } => {
+                let outcome = match SellCustomizationRequest::from_args(item, count, vehicle) {
+                    Ok(request) => self.garage.sell_customizations(&request)?,
+                    Err(refusal) => Err(refusal),
+                };
+                match outcome {
+                    Ok(sale) => {
+                        self.update(client, account, sale.0)?;
+                        info!(%client, request_id, sold = sale.1, "Granted a customization sale");
+                        let ext = pickle_dict([("count", PickleValue::from(sale.1))]);
+                        self.app.entity(account)?.onCmdResponseExt(request_id, RES_SUCCESS, String::new(), Pickle(ext))?;
+                    }
+                    Err(refusal) => self.answer_garage_request(client, account, request_id, "a customization sale", Err(refusal))?,
+                }
+            }
+            // `[item id, amount, vehicle type, customization type]`, `Inventory.addCustomizationItem`:
+            // a development command, which gives the items for nothing.
+            schema::AccountBase::DoCmdInt3Str { request_id, cmd: CMD_ADD_CUSTOMIZATION_ITEM, arg0: item_id, arg1: amount, arg2: vehicle, arg: kind } => {
+                let outcome = match GrantCustomizationRequest::from_args(item_id, amount, vehicle, &kind) {
+                    Ok(request) => self.garage.grant_customization(&request)?,
+                    Err(refusal) => Err(refusal),
+                };
+                self.answer_garage_request(client, account, request_id, "a customization grant", outcome)?;
             }
             schema::AccountBase::DoCmdInt3 { cmd: CMD_REQ_QUEUE_INFO, .. } => {
                 let classes = self.enqueued.values()
@@ -1385,8 +1610,7 @@ impl BaseThread {
             schema::AccountBase::DoCmdInt3 { request_id, cmd: CMD_PRB_READY, arg0: vehicle_id, .. } => {
                 let vehicle_descr = self.garage.vehicle(vehicle_id)
                     .ok_or_else(|| invalid_data("Readying with no such vehicle"))?
-                    .descr
-                    .encode();
+                    .compact_descr();
                 let command = PrebattleCommand::Ready { vehicle_id, vehicle_descr };
                 self.prebattle_command(client, account, request_id, command)?;
             }
@@ -1444,14 +1668,51 @@ impl BaseThread {
                 self.app.entity(account)?.onCmdResponse(request_id, RES_SUCCESS, String::new())?;
                 self.leave_prebattle(client, account)?;
             }
-            // Accepted without effect, as nothing depends on them yet.
-            schema::AccountBase::DoCmdInt2 { request_id, cmd: CMD_SET_ACTIVE_VEH_SEASON, .. }
-            | schema::AccountBase::DoCmdStr { request_id, cmd: CMD_RESET_SESSION_STAT, .. } => {
+            // Accepted without effect, as nothing depends on them yet: the active season of a
+            // vehicle (the client only logs the answer), and the "new" marks of customization
+            // items (no item is ever new, as no novelty table is sent).
+            schema::AccountBase::DoCmdInt2 { request_id, cmd: CMD_SET_ACTIVE_VEH_SEASON, .. } |
+            schema::AccountBase::DoCmdIntArr { request_id, cmd: CMD_RESET_C11N_ITEMS_NOVELTY, .. } |
+            schema::AccountBase::DoCmdStr { request_id, cmd: CMD_RESET_SESSION_STAT, .. } => {
                 self.app.entity(account)?.onCmdResponse(request_id, RES_SUCCESS, String::new())?;
             }
             _ => warn!(%client, "Left a request unanswered: {name}"),
         }
         Ok(())
+    }
+
+    /// Answer a request of the client to its garage, `what` being what it asked for: update
+    /// the client's account data with the diff if it was granted, else tell it why not. A
+    /// stale shop is answered with the current revision, so that the client loads the shop
+    /// again.
+    fn answer_garage_request(
+        &mut self,
+        client: ClientKey,
+        account: EntityKey<schema::Account>,
+        request_id: i16,
+        what: &str,
+        outcome: Result<Vec<(&'static str, PickleValue)>, Refusal>,
+    ) -> io::Result<()> {
+
+        match outcome {
+            Ok(diff) => {
+                self.update(client, account, diff)?;
+                info!(%client, request_id, "Granted {what}");
+                self.app.entity(account)?.onCmdResponse(request_id, RES_SUCCESS, String::new())?;
+            }
+            Err(Refusal::ShopDesync) => {
+                info!(%client, request_id, "Refused {what}: {}", Refusal::ShopDesync.reason());
+                let ext = pickle_dict([("shopRev", PickleValue::from(garage::shop::REVISION))]);
+                self.app.entity(account)?.onCmdResponseExt(request_id, RES_SHOP_DESYNC, String::new(), Pickle(ext))?;
+            }
+            Err(refusal) => {
+                info!(%client, request_id, "Refused {what}: {}", refusal.reason());
+                self.app.entity(account)?.onCmdResponse(request_id, refusal.result(), String::new())?;
+            }
+        }
+
+        Ok(())
+
     }
 
     /// Answer an account command with a stream of its data, zlib-compressed.
@@ -1824,8 +2085,20 @@ pub struct VehicleLoadout {
     crew: Vec<Vec<u8>>,
     /// Its loadouts, see `account::GarageVehicle::setups`.
     setups: pickle::Value,
-    /// The loadouts selected, of each kind.
-    setup_indexes: pickle::Value,
+    /// The outfit it wears in each season, as the bytes the account keeps.
+    outfits: BTreeMap<SeasonType, Vec<u8>>,
+    /// The setup each group of setups is on, as an index in its loadouts of `setups`.
+    setup_indexes: BTreeMap<SetupGroup, usize>,
+    /// The battle post-progression feature descriptor of each enabled setup group.
+    setup_features: BTreeMap<SetupGroup, i32>,
+    /// The groups of setups whose switching before the battle is disabled.
+    disabled_switches: Vec<SetupGroup>,
+    /// Its shells in each setup of the group of equipment and shells, by integer
+    /// descriptor and how many of each, in the order of `ammo`.
+    setup_ammo: Vec<Vec<(i64, u32)>>,
+    /// Its fitted consumables in each setup of the group of equipment and shells, by integer
+    /// descriptor.
+    setup_consumables: Vec<Vec<i64>>,
     /// How it moves: its speeds, engine power, weight, rolling friction and bounds.
     mobility_def: MobilityDef,
     /// How its turret and gun aim: their speeds, limits, dispersion and reload.
@@ -1840,6 +2113,9 @@ pub struct VehicleLoadout {
     vision_def: VisionDef,
     /// Its shells, by integer descriptor, and how many of each.
     ammo: Vec<(i64, u32)>,
+    /// Its fitted consumables, by integer descriptor: what its ammunition list holds beside
+    /// its shells. Their use is not simulated.
+    consumables: Vec<i64>,
     /// How its gun fires each of its shells, in the order of `ammo`.
     shot_defs: Vec<ShotDef>,
     /// Its parts' collision models and armour, which shells hit.
@@ -1858,6 +2134,19 @@ pub struct VehicleLoadout {
     sight_pointer_def: Option<SightPointerDef>,
     /// Its laser target designator, if it has one.
     target_designator_def: Option<TargetDesignatorDef>,
+}
+
+impl VehicleLoadout {
+
+    /// The outfit it wears in a battle on a map of this season, as the bytes the clients
+    /// read, see [`Outfit::for_battle`]: none at all if it wears none.
+    pub fn battle_outfit(&self, season: SeasonType) -> Vec<u8> {
+        Outfit::for_battle(
+            self.outfits.get(&season).map(Vec::as_slice),
+            self.outfits.get(&SeasonType::All).map(Vec::as_slice),
+        )
+    }
+
 }
 
 /// The client version the server requires, which the client checks against the
@@ -1974,8 +2263,9 @@ fn postmortem_settings() -> PickleValue {
 /// their optional fields and with empty lists. Story mode, fort rush, the Grinch event
 /// and the newbie hints (accounts have no battles yet) are disabled, and the dates are
 /// the captured ones.
-fn server_settings() -> Pickle {
-    Pickle(wgtk::pickle!({
+fn server_settings(setup_switching: bool) -> Pickle {
+
+    let mut settings = wgtk::pickle!({
         "file_server": {},
         "ranked_config": {"isEnabled": false},
         "regional_settings": {
@@ -2045,12 +2335,50 @@ fn server_settings() -> Pickle {
             "eventName": "story_mode_vday",
         },
         "umgConfig": {"enableAllDaily": 1, "enableAllWeekly": 1, "enableDailyWeeklyUI": 1, "enablePM3Banner": 1, "slides": []},
-        "umgEvents": {"weights": []},
-        "umgMissions": {"weights": []},
+        "umgEvents": {"weights": [
+            {"name": "IntegratedAuctionEntryPont", "weight": 100},
+            {"name": "PM4EntryPoint", "weight": 90},
+            {"name": "retro_ho", "weight": 80},
+        ]},
+        "umgMissions": {"weights": [
+            {"name": "regular_daily_1", "weight": 100},
+            {"name": "regular_daily_2", "weight": 100},
+            {"name": "regular_daily_3", "weight": 100},
+            {"name": "premium_daily", "weight": 100},
+            {"name": "weekly", "weight": 100},
+        ]},
         "veh_playlists_config": {"isVehPlaylistsEnabled": true},
+        // Battle boosters are for sale and may be applied: the client's default is off
+        // (`ServerSettings.isBattleBoostersEnabled`, `BattleBooster.isForSale`).
+        "isBattleBoostersEnabled": true,
         "isTrainingBattleEnabled": true,
         "weekly_quests_config": {"enabled": true, "rerollTimeout": 14400},
-    }))
+    });
+
+    // Post-progression, with the two features that switch setups only: it is what lets a
+    // vehicle with a tree offer them. No vehicle is forbidden, none rented is enabled.
+    if let (true, PickleValue::Dict(entries)) = (setup_switching, &mut settings) {
+        entries.insert(PickleValue::from(POST_PROGRESSION_SETTINGS_KEY), post_progression_config());
+    }
+
+    Pickle(settings)
+
+}
+
+/// The server's post-progression setting: on, with the features that switch setups, for
+/// every vehicle, as `VehiclePostProgressionConfig` reads it (`helpers/server_settings.py:850-875`,
+/// from decompiled source).
+fn post_progression_config() -> PickleValue {
+
+    let features = SetupGroup::ALL.into_iter().map(|group| PickleValue::from(group.feature())).collect();
+
+    wgtk::pickle!({
+        "isPostProgressionEnabled": true,
+        "enabledFeatures": (PickleValue::Set(features)),
+        "forbiddenVehicles": (PickleValue::Set(BTreeSet::new())),
+        "enabledRentedVehicles": (PickleValue::Set(BTreeSet::new())),
+    })
+
 }
 
 /// The `showGUI` context of a player's account, of this id: the server's time and the
@@ -2182,8 +2510,8 @@ fn vehicle_health_info(entity_id: EntityId, health: i64) -> schema::VehicleHealt
 }
 
 /// The `vehicleAmmoList` of a vehicle with these shells, by integer descriptor, count
-/// and count in the magazine, and the standard consumables.
-fn ammo_list(shells: impl Iterator<Item = (i64, u32, u32)>) -> Vec<schema::VehicleAmmo> {
+/// and count in the magazine, and these consumables.
+fn ammo_list(shells: impl Iterator<Item = (i64, u32, u32)>, consumables: &[i64]) -> Vec<schema::VehicleAmmo> {
     let ammo = |compact_descr: i64, quantity: u16, in_clip: u16, stage: u16, total_time: i16| schema::VehicleAmmo {
         compactDescr: compact_descr as i32,
         endTime: 0.0,
@@ -2195,7 +2523,7 @@ fn ammo_list(shells: impl Iterator<Item = (i64, u32, u32)>) -> Vec<schema::Vehic
     };
     shells
         .map(|(cd, count, in_magazine)| ammo(cd, count as u16, in_magazine as u16, 0, 0))
-        .chain(CONSUMABLES.iter().map(|&cd| ammo(cd, u16::MAX, 3, 3, 60)))
+        .chain(consumables.iter().map(|&cd| ammo(cd, u16::MAX, 3, 3, 60)))
         .collect()
 }
 
@@ -2208,4 +2536,55 @@ fn gun_reload_time(base_time: f32, end_time: f32, time_left: f32) -> schema::Gun
         endTime: end_time,
         timeLeft: time_left,
     }
+}
+
+#[cfg(test)]
+mod tests {
+
+    use super::*;
+
+    /// The entries of the server settings, with setup switching on or off.
+    fn settings_entries(setup_switching: bool) -> BTreeMap<PickleValue, PickleValue> {
+        match server_settings(setup_switching).0 {
+            PickleValue::Dict(entries) => entries,
+            other => panic!("not a dict: {other:?}"),
+        }
+    }
+
+    /// The ammunition list holds the shells, then the consumables the vehicle carries, none
+    /// for a vehicle that carries none.
+    #[test]
+    fn ammo_list_carries_the_fitted_consumables() {
+
+        let shells = [(513, 20, 2), (769, 10, 0)];
+
+        let list = ammo_list(shells.into_iter(), &[1019, 507]);
+        let descrs = list.iter().map(|ammo| (ammo.compactDescr, ammo.quantity)).collect::<Vec<_>>();
+        assert_eq!(descrs, [(513, 20), (769, 10), (1019, u16::MAX), (507, u16::MAX)]);
+
+        assert_eq!(ammo_list(shells.into_iter(), &[]).len(), 2);
+        assert_eq!(ammo_list(shells.into_iter(), &CONSUMABLES).len(), 5);
+
+    }
+
+    /// The server settings turn post-progression on, with the two features that switch
+    /// setups, as `VehiclePostProgressionConfig` reads them, only once setup switching is on.
+    #[test]
+    fn post_progression_setting() {
+
+        let key = PickleValue::from("vehicle_post_progression_config");
+
+        assert!(!settings_entries(false).contains_key(&key));
+
+        let config = settings_entries(true).remove(&key).expect("a post-progression config");
+        let features = ["shells_consumables_switch", "opt_dev_boosters_switch"].map(PickleValue::from);
+        assert_eq!(config, wgtk::pickle!({
+            "isPostProgressionEnabled": true,
+            "enabledFeatures": (PickleValue::Set(BTreeSet::from(features))),
+            "forbiddenVehicles": (PickleValue::Set(BTreeSet::new())),
+            "enabledRentedVehicles": (PickleValue::Set(BTreeSet::new())),
+        }));
+
+    }
+
 }

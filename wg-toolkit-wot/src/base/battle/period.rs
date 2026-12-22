@@ -122,6 +122,12 @@ impl ArenaPeriod {
         matches!(self, Self::Battle(_) | Self::Exterminated { .. })
     }
 
+    /// Whether the battle has yet to fight: it waits for its clients or counts down, which
+    /// is when the clients may still switch the setups of their vehicles.
+    pub fn preparing(self) -> bool {
+        matches!(self, Self::Waiting(_) | Self::Countdown(_))
+    }
+
     /// Whether it has been over for long enough: its clients go back to their garage.
     pub fn done(self) -> bool {
         matches!(self, Self::AfterBattle { until, .. } if Instant::now() >= until)

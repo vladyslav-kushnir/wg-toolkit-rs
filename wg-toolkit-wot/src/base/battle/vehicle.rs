@@ -2,6 +2,7 @@
 //! the clients as it moves, firing and reloading, its settings changed by the client
 //! driving it, and taking damage.
 
+use std::collections::BTreeMap;
 use std::f32::consts::PI;
 use std::sync::Arc;
 use std::io;
@@ -15,7 +16,7 @@ use wgtk::pickle::Value as PickleValue;
 
 use crate::base::{
     ammo_list, gun_reload_time, targeting_info, vehicle_health_info, vehicle_settings, VehicleLoadout,
-    VehicleSettingCode, NO_PREFAB_EFFECTS,
+    VehicleSettingCode, CONSUMABLES, NO_PREFAB_EFFECTS,
 };
 use crate::game::item_defs::{
     AimingDef, GeneralWheels, MobilityDef, SecondaryGunKind, ShotDef, SiegeDef, StunEffects, VehicleDef, VisionDef,
@@ -31,8 +32,10 @@ use crate::base::ballistics::low_charge_shot::GunLowChargeShot;
 use crate::game::collision::{VehicleCollision, VehiclePart};
 use crate::base::ballistics::propellant_gun::GunPropellant;
 use crate::base::ballistics::secondary_gun::SecondaryGun;
+use crate::base::garage::setup_group::{SetupGroup, SETUP_CAPACITY};
 use crate::base::ballistics::heat::GunHeat;
 use crate::base::garage::player::Player;
+use crate::game::season_type::SeasonType;
 use crate::game::items::IntCompactDescr;
 use crate::base::ballistics::gun::Gun;
 use crate::game::schema;
@@ -42,12 +45,12 @@ use super::efficiency::{AttackReason, VehicleEfficiency};
 use super::scanner::{InfraredScanner, ScanSector};
 use super::rockets::RocketBoosters;
 use super::nitro::LiquidBoosters;
+use super::bot::{Bot, BotSpot};
 use super::spawn::TeamStart;
 use super::fury::BattleFury;
 use super::hit::ShellHit;
 use super::view_delay;
 use super::team::Team;
-use super::bot::Bot;
 
 
 /// The most gun installations a vehicle has: its gun, and a secondary one.
@@ -108,9 +111,6 @@ const SHOT_REVEAL_TIME: f64 = 3.0;
 
 /// How much a shell's damage varies, either way, as a share of it.
 const DAMAGE_SPREAD: f32 = 0.25;
-
-/// How long a vehicle burns after its last hit, in seconds.
-const FIRE_DURATION: f64 = 5.0;
 
 /// `SPECIAL_VEHICLE_HEALTH.AMMO_BAY_DESTROYED`: the health a vehicle destroyed by its
 /// ammo bay is shown with, which its clients show it burnt out from.
@@ -225,6 +225,20 @@ pub struct BattleVehicle {
     pub id: VehicleId,
     /// Its gun: its shells, its magazine and its reload.
     pub gun: Gun,
+    /// The consumables it carries, by integer descriptor, which its ammunition list shows
+    /// beside its shells. Nothing activates them: using one has no effect.
+    consumables: Vec<i64>,
+    /// The setup each group of its setups is on, which its client may switch until the
+    /// battle fights, see [Self::switch_setup].
+    setup_indexes: BTreeMap<SetupGroup, usize>,
+    /// The enabled setup groups whose switch the player has left on for the battle.
+    switchable_setups: Vec<SetupGroup>,
+    /// Its shells in each setup of its group of equipment and shells, by integer descriptor
+    /// and how many of each, in the order of its gun's shells.
+    setup_ammo: Vec<Vec<(i64, u32)>>,
+    /// Its consumables in each setup of its group of equipment and shells, by integer
+    /// descriptor.
+    setup_consumables: Vec<Vec<i64>>,
     /// Its parts' collision models and armour, which shells hit.
     pub collision: Arc<VehicleCollision>,
     /// How far it sees and how hard it is to see, unstunned, see [`Self::view_range`].
@@ -261,8 +275,6 @@ pub struct BattleVehicle {
     /// The index of its oldest damage sticker, which its next one replaces once it has
     /// [`MAX_DAMAGE_STICKERS`].
     oldest_sticker: usize,
-    /// Its fire, with the game time it goes out at, see [`FIRE_DURATION`].
-    fire: Option<(ComponentKey<schema::Fire>, f64)>,
     /// The damage each hit deals it instead of its shell's, if it is invincible: then
     /// it never loses its last health point, nor drowns, see [`Self::take_damage`] and
     /// [`Self::drowns`]. A dev's `/invincible`.
@@ -532,7 +544,8 @@ impl BattleVehicle {
 
     /// The vehicle of a battle's player, created in its space at `start`, of the given
     /// configuration: it belongs to the player's avatar, and its client drives it once
-    /// it has it, see [`Self::enter`].
+    /// it has it, see [`Self::enter`]. It wears the outfit it has for the season of the
+    /// battle's map.
     #[allow(clippy::too_many_arguments)]
     pub fn player(
         app: &mut base::App,
@@ -545,9 +558,11 @@ impl BattleVehicle {
         team: Team,
         start: TeamStart,
         info_index: u32,
+        season: SeasonType,
     ) -> io::Result<Self> {
 
-        let public = public_info(player.name, &loadout.descr, team, loadout.max_health as u16, loadout.crew.len());
+        let outfit = loadout.battle_outfit(season);
+        let public = public_info(player.name, &loadout.descr, outfit, team, loadout.max_health as u16, loadout.crew.len());
         let vehicle = app.create_entity::<schema::Vehicle>(space, EntityInit {
             position: start.position,
             direction: start.direction,
@@ -559,7 +574,8 @@ impl BattleVehicle {
         info!(%avatar, entity_id = %vehicle.id(), "Created the vehicle, at {:?}", start.position);
 
         let driven = Vehicle::new(start.position, start.direction, loadout.mobility_def.clone(), loadout.aiming_def.clone());
-        let info = vehicle_info(vehicle.id(), &public, player.id);
+        let mut info = vehicle_info(vehicle.id(), &public, player.id);
+        info.vehPostProgression = loadout.setup_features.values().copied().collect();
         let mut entity = app.entity(vehicle)?;
         init_vehicle(&mut entity, avatar.id(), public, driven.turret.gun_angles_packed())?;
 
@@ -579,9 +595,10 @@ impl BattleVehicle {
         entity.set_crewCompactDescrs(loadout.crew.iter().cloned().map(Bytes).collect())?;
         entity.set_enhancements(empty_dict())?;
         entity.set_setups(Pickle(loadout.setups.clone()))?;
-        entity.set_setupsIndexes(Pickle(loadout.setup_indexes.clone()))?;
+        entity.set_setupsIndexes(Pickle(setups_indexes(&loadout.setup_indexes)))?;
+        entity.set_vehPostProgression(info.vehPostProgression.clone())?;
         entity.set_vehPerks(empty_dict())?;
-        entity.set_disabledSwitches(Vec::new())?;
+        entity.set_disabledSwitches(loadout.disabled_switches.iter().map(|group| group.wire() as i32).collect())?;
         entity.set_ownVehiclePosition(None)?;
 
         let ammo = loadout.shot_defs.iter().cloned().zip(loadout.ammo.iter().map(|&(_, count)| count)).collect();
@@ -632,6 +649,13 @@ impl BattleVehicle {
                 .with_magazine(loadout.magazine_def.clone())
                 .with_secondary_gun(loadout.secondary_gun_def.clone(), loadout.aiming_def.dispersion_angle)
                 .with_quick_change_factor(QUICK_SHELL_CHANGER_FACTOR),
+            consumables: loadout.consumables.clone(),
+            setup_indexes: loadout.setup_indexes.clone(),
+            switchable_setups: loadout.setup_features.keys().copied()
+                .filter(|group| !loadout.disabled_switches.contains(group))
+                .collect(),
+            setup_ammo: loadout.setup_ammo.clone(),
+            setup_consumables: loadout.setup_consumables.clone(),
             collision: loadout.collision.clone(),
             vision_def: loadout.vision_def.clone(),
             mobility_def: loadout.mobility_def.clone(),
@@ -646,7 +670,6 @@ impl BattleVehicle {
             wheels_shown: 0.0,
             stickers: 0,
             oldest_sticker: 0,
-            fire: None,
             invincible: None,
             mobility_factors: MobilityFactors::default(),
             stun: None,
@@ -701,7 +724,7 @@ impl BattleVehicle {
         let driven = Vehicle::new(position, direction, def.mobility_def.clone(), def.aiming_def.clone());
         let gun_angles = driven.turret.gun_angles_packed();
 
-        let public = public_info(name, compact_descr, team, def.max_health as u16, def.crew_roles.len());
+        let public = public_info(name, compact_descr, Vec::new(), team, def.max_health as u16, def.crew_roles.len());
 
         let vehicle = app.create_entity::<schema::Vehicle>(space, EntityInit {
             position,
@@ -731,6 +754,11 @@ impl BattleVehicle {
             driver: Driver::Bot(Bot::default()),
             id: world.add(driven),
             gun,
+            consumables: CONSUMABLES.to_vec(),
+            setup_indexes: BTreeMap::new(),
+            switchable_setups: Vec::new(),
+            setup_ammo: Vec::new(),
+            setup_consumables: Vec::new(),
             collision: def.collision.clone(),
             vision_def: def.vision_def.clone(),
             mobility_def: def.mobility_def.clone(),
@@ -745,7 +773,6 @@ impl BattleVehicle {
             wheels_shown: 0.0,
             stickers: 0,
             oldest_sticker: 0,
-            fire: None,
             invincible: None,
             mobility_factors: MobilityFactors::default(),
             stun: None,
@@ -832,7 +859,7 @@ impl BattleVehicle {
         own_vehicle.set_targetingInfo(Some(targeting_info(&loadout.aiming_def, 1.0, 0.0, 0.0)))?;
         // What the real server sends right after, as updates: the ammunition, the
         // shells loaded, the reload and the health.
-        own_vehicle.set_vehicleAmmoList(gun_ammo_list(&self.gun))?;
+        own_vehicle.set_vehicleAmmoList(gun_ammo_list(&self.gun, &self.consumables))?;
         own_vehicle.set_vehicleSettings(vehicle_settings(entity_id, &self.gun))?;
         own_vehicle.set_vehicleGunReloadTime(gun_reload_time(loadout.aiming_def.reload_time, 0.0, 0.0))?;
         if self.gun.auto_reloads() {
@@ -994,6 +1021,19 @@ impl BattleVehicle {
 
     pub fn alive(&self) -> bool {
         self.health > 0
+    }
+
+    /// A bot's aim point at the centre of its hull.
+    pub fn hull_spot(&self) -> BotSpot {
+
+        let bounds = self.collision.parts[VehiclePart::Hull as usize].bounds;
+        BotSpot::Vehicle {
+            vehicle: self.id,
+            part: VehiclePart::Hull,
+            local: (bounds[0] + bounds[1]) / 2.0,
+            hull_position: self.collision.hull_position,
+        }
+
     }
 
     /// Its bot, if one drives it.
@@ -1342,7 +1382,7 @@ impl BattleVehicle {
             return Ok(());
         };
         let mut own_vehicle = app.component(own_vehicle)?;
-        own_vehicle.set_vehicleAmmoList(gun_ammo_list(&self.gun))?;
+        own_vehicle.set_vehicleAmmoList(gun_ammo_list(&self.gun, &self.consumables))?;
         own_vehicle.set_vehicleSettings(vehicle_settings(self.entity.id(), &self.gun))?;
         if burst_reload_started {
             own_vehicle.set_vehicleGunReloadTime(reload_time(&self.gun, now))?;
@@ -1354,7 +1394,7 @@ impl BattleVehicle {
     /// Give its client its gun as it is at game time `now`, if a client drives it.
     pub fn show_gun(&self, app: &mut base::App, now: f64) -> io::Result<()> {
         match self.client_driver().and_then(|driver| driver.own_vehicle) {
-            Some(own_vehicle) => show_gun(app, own_vehicle, self.entity.id(), &self.gun, now),
+            Some(own_vehicle) => show_gun(app, own_vehicle, self.entity.id(), &self.gun, &self.consumables, now),
             None => Ok(()),
         }
     }
@@ -1373,7 +1413,7 @@ impl BattleVehicle {
 
         let mut own_vehicle = app.component(own_vehicle)?;
         if shell_loaded || (loaded && self.gun.has_magazine()) {
-            own_vehicle.set_vehicleAmmoList(gun_ammo_list(&self.gun))?;
+            own_vehicle.set_vehicleAmmoList(gun_ammo_list(&self.gun, &self.consumables))?;
         }
         if shell_loaded {
             own_vehicle.set_vehicleClipReloadTime(clip_reload_time(&self.gun, now))?;
@@ -1984,10 +2024,44 @@ impl BattleVehicle {
         self.show_extra_shot_clip(app)?;
         let Some(own_vehicle) = self.client_driver().and_then(|driver| driver.own_vehicle) else { return Ok(()) };
         if reloads {
-            show_gun(app, own_vehicle, self.entity.id(), &self.gun, now)
+            show_gun(app, own_vehicle, self.entity.id(), &self.gun, &self.consumables, now)
         } else {
             app.component(own_vehicle)?.set_vehicleSettings(vehicle_settings(self.entity.id(), &self.gun))
         }
+
+    }
+
+    // -- Its setups --
+
+    /// Switch a group of its setups to the setup at this index, as its client asked before
+    /// the battle fights: the setups it is on are told, and for the group of equipment
+    /// and shells its gun carries that setup's shells, the next it loads the first of those
+    /// it has, and its ammunition list shows them with that setup's consumables. Whether it
+    /// was switched: the group must be switchable and the setup within its capacity.
+    pub fn switch_setup(&mut self, app: &mut base::App, group: SetupGroup, layout: usize, now: f64) -> io::Result<bool> {
+
+        if layout >= SETUP_CAPACITY || !self.switchable_setups.contains(&group) {
+            return Ok(false);
+        }
+
+        self.setup_indexes.insert(group, layout);
+        app.entity(self.entity)?.set_setupsIndexes(Pickle(setups_indexes(&self.setup_indexes)))?;
+
+        if group == SetupGroup::EquipmentAndShells {
+
+            let counts = self.setup_ammo.get(layout)
+                .into_iter()
+                .flatten()
+                .map(|&(_, count)| count)
+                .collect::<Vec<_>>();
+            self.gun.set_shell_counts(&counts);
+            self.consumables = self.setup_consumables.get(layout).cloned().unwrap_or_default();
+
+            self.show_gun(app, now)?;
+
+        }
+
+        Ok(true)
 
     }
 
@@ -2777,8 +2851,8 @@ impl BattleVehicle {
     }
 
     /// It drowns at game time `now`, in this battle: its health drops to none, by its own
-    /// doing, as the captured server shows a vehicle's fall, its fire put out and its
-    /// countdown gone, and every client lists it destroyed, drowned, on each of these.
+    /// doing, as the captured server shows a vehicle's fall, its countdown goes away,
+    /// and every client lists it as drowned.
     pub fn drown(
         &mut self,
         app: &mut base::App,
@@ -2797,9 +2871,6 @@ impl BattleVehicle {
         let mut entity = app.entity(self.entity)?;
         entity.set_health(0)?;
         entity.onHealthChanged(0, old_health as i16, entity_id, AttackReason::Drowning as u8, -1)?;
-        if let Some((fire, _)) = self.fire.take() {
-            app.remove_component(fire)?;
-        }
         info!(battle, %entity_id, "Drowned a vehicle: {old_health} -> 0");
 
         self.under_water = None;
@@ -2810,21 +2881,12 @@ impl BattleVehicle {
 
     // -- Its damage --
 
-    /// Put out its fire at game time `now`, if it is due to go out, in this battle.
-    pub fn put_out_fire(&mut self, app: &mut base::App, battle: u32, now: f64) -> io::Result<()> {
-        if let Some((fire, _)) = self.fire.take_if(|&mut (_, until)| until <= now) {
-            app.remove_component(fire)?;
-            info!(battle, entity_id = %self.entity.id(), "Put out a vehicle's fire");
-        }
-        Ok(())
-    }
-
     /// It takes a shell's damage at game time `now`, in this battle, varied by up to
     /// [`DAMAGE_SPREAD`] either way: its health drops, in its `schema::OwnVehicle` too
     /// when a client drives it, and the clients see the hit, as the captured server
-    /// shows one. A damaging hit sets it on fire, which a kill puts out, and counts as
-    /// taken, a shell it stopped, alive, as blocked, once a shell, see
-    /// [`VehicleEfficiency`]. A wreck takes none, its clients only see the hit; an
+    /// shows one. Damage counts as taken, and a shell it stopped while alive counts
+    /// as blocked once per shell, see [`VehicleEfficiency`]. A wreck takes no damage;
+    /// its clients only see the hit. An
     /// invincible vehicle its own, down to 1 health point at least, see
     /// [`Self::invincible`]. A decisive shell piercing it with less health than its
     /// damage, before its spread, destroys its ammo bay, and it with it, see
@@ -2885,19 +2947,6 @@ impl BattleVehicle {
             self.stick(app, sticker)?;
         }
 
-        match (self.fire.take(), killed) {
-            (Some((fire, _)), true) => app.remove_component(fire)?,
-            (Some((fire, _)), false) => self.fire = Some((fire, now + FIRE_DURATION)),
-            (None, true) => {}
-            (None, false) if amount == 0 => {}
-            (None, false) => {
-                let mut entity = app.entity(self.entity)?;
-                let mut fire = entity.add_component::<schema::Fire>(Audience::AllClients)?;
-                fire.set_fireInfo(None)?;
-                self.fire = Some((fire.key(), now + FIRE_DURATION));
-                info!(battle, %entity_id, "Set a vehicle on fire");
-            }
-        }
         Ok(amount)
 
     }
@@ -3159,13 +3208,13 @@ fn empty_dict() -> Pickle {
     Pickle(PickleValue::Dict(Default::default()))
 }
 
-/// The `publicInfo` of a vehicle of the given name, descriptor, team, health and crew
-/// size: no camouflage, marks, crew skins nor frags.
-fn public_info(name: String, descr: &[u8], team: Team, max_health: u16, crew: usize) -> schema::PublicVehicleInfo {
+/// The `publicInfo` of a vehicle of the given name, descriptor, outfit (none if empty), team,
+/// health and crew size: no marks, crew skins nor frags.
+fn public_info(name: String, descr: &[u8], outfit: Vec<u8>, team: Team, max_health: u16, crew: usize) -> schema::PublicVehicleInfo {
     schema::PublicVehicleInfo {
         name,
         compDescr: Bytes(descr.to_vec()),
-        outfit: Bytes::default(),
+        outfit: Bytes(outfit),
         outfitLevel: 0,
         index: 0,
         team: team as u8,
@@ -3344,10 +3393,17 @@ fn default_dog_tag() -> schema::DogTag {
 /// Give the client its gun as it is: its shells and how many are left, in its magazine
 /// too, the shells it loads, its reload if any, and its magazine's next shell loading
 /// for one loading a shell at a time.
-fn show_gun(app: &mut base::App, own: ComponentKey<schema::OwnVehicle>, entity_id: EntityId, gun: &Gun, now: f64) -> io::Result<()> {
+fn show_gun(
+    app: &mut base::App,
+    own: ComponentKey<schema::OwnVehicle>,
+    entity_id: EntityId,
+    gun: &Gun,
+    consumables: &[i64],
+    now: f64,
+) -> io::Result<()> {
 
     let mut own = app.component(own)?;
-    own.set_vehicleAmmoList(gun_ammo_list(gun))?;
+    own.set_vehicleAmmoList(gun_ammo_list(gun, consumables))?;
     own.set_vehicleSettings(vehicle_settings(entity_id, gun))?;
 
     if gun.reload().is_some() {
@@ -3360,9 +3416,17 @@ fn show_gun(app: &mut base::App, own: ComponentKey<schema::OwnVehicle>, entity_i
 
 }
 
-/// The `vehicleAmmoList` of a gun.
-fn gun_ammo_list(gun: &Gun) -> Vec<schema::VehicleAmmo> {
-    ammo_list(gun.ammo_state().map(|(def, count, in_magazine)| (def.compact_descr.to_int(), count, in_magazine)))
+/// The `setupsIndexes` of a vehicle: the setup each group of its setups is on, by group id,
+/// as the client's prebattle setups read them.
+fn setups_indexes(indexes: &BTreeMap<SetupGroup, usize>) -> PickleValue {
+    PickleValue::Dict(indexes.iter()
+        .map(|(group, &layout)| (PickleValue::from(group.wire()), PickleValue::from(layout as i64)))
+        .collect())
+}
+
+/// The `vehicleAmmoList` of a gun, with the consumables of its vehicle.
+fn gun_ammo_list(gun: &Gun, consumables: &[i64]) -> Vec<schema::VehicleAmmo> {
+    ammo_list(gun.ammo_state().map(|(def, count, in_magazine)| (def.compact_descr.to_int(), count, in_magazine)), consumables)
 }
 
 /// The `vehicleGunReloadTime` of a gun at game time `now`: the reload going on, else
@@ -3612,6 +3676,9 @@ struct Damage {
 /// an explosion beside it, its center; and the damage, also as a fraction of its
 /// maximum health out of 255. Then, when it took damage, its new health, and its ammo
 /// bay exploding once the shell destroyed it.
+///
+/// Flames are a separate ignition effect: decompiled `scripts/client/Fire.py:19-39`
+/// shows that attaching the `Fire` component plays flames even without `fireInfo`.
 fn show_damage(
     vehicle: &mut Entity<'_, schema::Vehicle>,
     shot: &Shot,
@@ -3720,6 +3787,22 @@ mod tests {
     use crate::base::physics::fixtures::chieftain_mobility;
     use crate::game::item_defs::GeneralWheel;
     use super::*;
+
+    /// The outfit of a vehicle reaches its public info, and the entry of the battle's vehicles
+    /// info that the clients read it from: the bytes as they are, none for a bot.
+    #[test]
+    fn outfit_reaches_the_public_info() {
+
+        let outfit = vec![0x04, 0x10, 0x05];
+        let public = public_info("player".to_string(), &[1, 2], outfit.clone(), Team::One, 500, 4);
+        assert_eq!(public.outfit, Bytes(outfit.clone()));
+        assert_eq!(public.outfitLevel, 0);
+        assert_eq!(vehicle_info(EntityId(7), &public, 3).outfitCD, Bytes(outfit));
+
+        let bot = public_info("bot".to_string(), &[1, 2], Vec::new(), Team::Two, 500, 4);
+        assert_eq!(bot.outfit, Bytes::default());
+
+    }
 
     #[test]
     fn packs_wheels_as_the_client_reads_them() {
