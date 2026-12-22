@@ -34,7 +34,7 @@ use tracing::{Event, Subscriber};
 use wgtk::res::fs::ResFilesystem;
 use wgtk::script::{self, Script};
 
-use crate::base::{AdvertiseRule, DebugChannel};
+use crate::base::{ActiveEvent, AdvertiseRule, DebugChannel, EventState, CHRISTMAS_DEFAULT_HANGAR};
 
 
 /// World of Tanks server tools.
@@ -551,6 +551,21 @@ pub struct BaseArgs {
     /// then queued goes into one battle.
     #[arg(long, default_value_t = 10)]
     pub queue_wait: u64,
+    /// A seasonal event the server runs, here the hangar and the account data it needs.
+    /// Can be repeated. None by default.
+    #[arg(long, value_enum)]
+    pub active_event: Vec<ActiveEvent>,
+    /// The state the Christmas event is in, when it runs: `in_progress` shows its
+    /// hangar's interface, `finished` or `not_started` hide it.
+    #[arg(long, value_enum, default_value = "in_progress")]
+    pub christmas_state: EventState,
+    /// How many days from now the Christmas event ends, when it runs.
+    #[arg(long, default_value_t = 30.0)]
+    pub christmas_days: f64,
+    /// The space the Christmas event's hangar is, as named in the game's `spaces`
+    /// directory, or `none` to leave the hangar as it is.
+    #[arg(long, default_value = CHRISTMAS_DEFAULT_HANGAR, value_parser = parse_space_name)]
+    pub christmas_hangar: String,
     /// Let the vehicles that have a post-progression tree switch between two setups of
     /// their shells and consumables, and of their optional devices and battle boosters:
     /// the client is told post-progression is on with these two features, each such
@@ -558,9 +573,20 @@ pub struct BaseArgs {
     /// account has all researched are elite, which the client needs to ask for a switch.
     #[arg(long)]
     pub setup_switching: bool,
-    /// Persist account progress, balances, stock and loadouts to this JSON file.
+    /// A JSON file the account keeps what the client saves on the server (its settings)
+    /// and its granted tokens in, so they outlast the server. Read if it exists, written
+    /// as they change. Without it they are forgotten when the server stops.
     #[arg(long)]
     pub state_file: Option<PathBuf>,
+}
+
+/// Parse a space name: letters, digits and underscores, as the game's spaces are named.
+fn parse_space_name(value: &str) -> Result<String, String> {
+    if !value.is_empty() && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        Ok(value.to_string())
+    } else {
+        Err(format!("Expected letters, digits and underscores, got {value:?}"))
+    }
 }
 
 /// Parse a `--spawn` value, `<x>,<z>,<yaw>`.

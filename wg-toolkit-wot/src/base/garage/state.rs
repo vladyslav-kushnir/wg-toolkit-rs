@@ -1,9 +1,13 @@
 //! What the account keeps from one session to the next: its balances (credits, gold and
 //! free experience), the experience of its vehicles, what it researched and the vehicles
-//! it bought, its item stock, vehicle loadouts and customization. They are written
-//! to a JSON file when one is given, so they survive server restarts.
+//! it bought, the settings the client saves on the server (`intUserSettings`, which hold
+//! the client's own flags, such as having seen the Holiday Ops intro) and the tokens it
+//! was granted. They are written to a JSON file when it is given, so they survive the
+//! server's restarts, and are sent back with the account's data. A new account has the
+//! starting balances and nothing researched or bought.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::path::{Path, PathBuf};
 use std::io::Write;
 use std::{fs, io};
@@ -16,6 +20,11 @@ use crate::game::season_type::SeasonType;
 
 use super::vehicle_setups::VehicleSetups;
 use super::refusal::Refusal;
+
+
+/// How long a granted token lasts, in seconds, ten years: tokens have no use for an
+/// expiry here, but the client wants one in the future. Our choice.
+const TOKEN_LIFETIME: i64 = 10 * 365 * 24 * 60 * 60;
 
 
 /// The credits of an account whose state doesn't say. Our choice.
@@ -47,6 +56,29 @@ pub struct AccountState {
     researched: BTreeSet<i64>,
     /// The vehicles the account bought, as `<nation>:<name>`, in the order it bought them.
     bought_vehicles: Vec<String>,
+    /// The client's settings, by section key, which the client packs into integers.
+    user_settings: BTreeMap<i64, i64>,
+    /// The tokens granted, with when each expires, in seconds since the epoch. Each is
+    /// held once.
+    tokens: BTreeMap<String, i64>,
+    /// The mask of the account's Holiday Ops hangar name, once it changed it.
+    hangar_name_mask: Option<i64>,
+    /// The level of each Holiday Ops customization object the account raised, by the
+    /// object's id.
+    object_levels: BTreeMap<i64, i64>,
+    /// The toy hung in each Holiday Ops decoration slot that has one, by the slot's id.
+    hung_toys: BTreeMap<i64, i64>,
+    /// The Holiday Ops toys the account has seen, as the ids of the toys by the id of the slot
+    /// they are offered to. The others are new, which the client marks.
+    seen_toys: BTreeMap<i64, BTreeSet<i64>>,
+    /// How much of each dynamic currency (the Holiday Ops resources) the account has, by
+    /// the currency's name.
+    currencies: BTreeMap<String, i64>,
+    /// When the account last collected its Holiday Ops resources: the game day, then the
+    /// time, in seconds since the epoch.
+    resource_collecting: Option<(i64, i64)>,
+    /// The id of the Holiday Ops experience bonus the account chose, once it did.
+    xp_bonus_choice: Option<i64>,
     /// How many of each item the account owns outside its vehicles, by integer descriptor:
     /// shells, optional devices and equipment. An item it has none of is absent.
     item_stock: BTreeMap<i64, i64>,
@@ -75,6 +107,15 @@ impl Default for AccountState {
             vehicle_xp: BTreeMap::new(),
             researched: BTreeSet::new(),
             bought_vehicles: Vec::new(),
+            user_settings: BTreeMap::new(),
+            tokens: BTreeMap::new(),
+            hangar_name_mask: None,
+            object_levels: BTreeMap::new(),
+            hung_toys: BTreeMap::new(),
+            seen_toys: BTreeMap::new(),
+            currencies: BTreeMap::new(),
+            resource_collecting: None,
+            xp_bonus_choice: None,
             item_stock: BTreeMap::new(),
             vehicle_setups: BTreeMap::new(),
             customization_items: BTreeMap::new(),
@@ -110,6 +151,51 @@ impl AccountState {
         state.bought_vehicles.extend(json["bought_vehicles"].as_array().into_iter().flatten()
             .filter_map(Json::as_str)
             .map(str::to_string));
+
+        for (key, value) in json["user_settings"].as_object().into_iter().flatten() {
+            if let (Ok(key), Some(value)) = (key.parse(), value.as_i64()) {
+                state.user_settings.insert(key, value);
+            }
+        }
+
+        for (name, expiry) in json["tokens"].as_object().into_iter().flatten() {
+            if let Some(expiry) = expiry.as_i64() {
+                state.tokens.insert(name.clone(), expiry);
+            }
+        }
+
+        state.hangar_name_mask = json["hangar_name_mask"].as_i64();
+
+        for (key, level) in json["object_levels"].as_object().into_iter().flatten() {
+            if let (Ok(key), Some(level)) = (key.parse(), level.as_i64()) {
+                state.object_levels.insert(key, level);
+            }
+        }
+
+        for (key, toy) in json["hung_toys"].as_object().into_iter().flatten() {
+            if let (Ok(key), Some(toy)) = (key.parse(), toy.as_i64()) {
+                state.hung_toys.insert(key, toy);
+            }
+        }
+
+        for (key, toys) in json["seen_toys"].as_object().into_iter().flatten() {
+            if let Ok(key) = key.parse() {
+                let toys = toys.as_array().into_iter().flatten().filter_map(Json::as_i64);
+                state.seen_toys.insert(key, toys.collect());
+            }
+        }
+
+        for (name, amount) in json["currencies"].as_object().into_iter().flatten() {
+            if let Some(amount) = amount.as_i64() {
+                state.currencies.insert(name.clone(), amount);
+            }
+        }
+
+        if let (Some(day), Some(time)) = (json["resource_collecting"][0].as_i64(), json["resource_collecting"][1].as_i64()) {
+            state.resource_collecting = Some((day, time));
+        }
+
+        state.xp_bonus_choice = json["xp_bonus_choice"].as_i64();
 
         for (key, count) in json["item_stock"].as_object().into_iter().flatten() {
             if let (Ok(key), Some(count)) = (key.parse(), count.as_i64().filter(|count| *count > 0)) {
@@ -235,6 +321,117 @@ impl AccountState {
 
         self.save()
 
+    }
+
+    /// Keep these settings of the client, as `(key, value)` pairs.
+    pub fn set_user_settings(&mut self, settings: impl IntoIterator<Item = (i64, i64)>) -> io::Result<()> {
+        self.user_settings.extend(settings);
+        self.save()
+    }
+
+    /// Grant a token, once.
+    pub fn grant_token(&mut self, name: &str) -> io::Result<()> {
+        self.tokens.insert(name.to_string(), now() + TOKEN_LIFETIME);
+        self.save()
+    }
+
+    /// Keep the mask of the account's Holiday Ops hangar name.
+    pub fn set_hangar_name_mask(&mut self, mask: i64) -> io::Result<()> {
+        self.hangar_name_mask = Some(mask);
+        self.save()
+    }
+
+    /// The mask of the account's Holiday Ops hangar name, if it changed it.
+    pub fn hangar_name_mask(&self) -> Option<i64> {
+        self.hangar_name_mask
+    }
+
+    /// Keep the level the account raised a Holiday Ops customization object to.
+    pub fn set_object_level(&mut self, object_id: i64, level: i64) -> io::Result<()> {
+        self.object_levels.insert(object_id, level);
+        self.save()
+    }
+
+    /// The level the account raised a Holiday Ops customization object to, if it did.
+    pub fn object_level(&self, object_id: i64) -> Option<i64> {
+        self.object_levels.get(&object_id).copied()
+    }
+
+    /// Keep a toy hung in a slot, or the slot emptied with `None`.
+    pub fn set_hung_toy(&mut self, slot_id: i64, toy_id: Option<i64>) -> io::Result<()> {
+        match toy_id {
+            Some(toy_id) => self.hung_toys.insert(slot_id, toy_id),
+            None => self.hung_toys.remove(&slot_id),
+        };
+        self.save()
+    }
+
+    /// The toy hung in a slot, if there is one.
+    pub fn hung_toy(&self, slot_id: i64) -> Option<i64> {
+        self.hung_toys.get(&slot_id).copied()
+    }
+
+    /// Keep these toys, as `(slot id, toy id)`, as seen or as new.
+    pub fn set_toys_seen<'a>(&mut self, toys: impl IntoIterator<Item = &'a (i64, i64)>, seen: bool) -> io::Result<()> {
+        for &(slot_id, toy_id) in toys {
+            if seen {
+                self.seen_toys.entry(slot_id).or_default().insert(toy_id);
+            } else if let Some(seen_toys) = self.seen_toys.get_mut(&slot_id) {
+                seen_toys.remove(&toy_id);
+            }
+        }
+        self.save()
+    }
+
+    /// Whether the account has seen this toy of this slot.
+    pub fn is_toy_seen(&self, slot_id: i64, toy_id: i64) -> bool {
+        self.seen_toys.get(&slot_id).is_some_and(|seen_toys| seen_toys.contains(&toy_id))
+    }
+
+    /// Give the account this much more of a currency, and keep when it last collected its
+    /// resources: the game day and the time.
+    pub fn add_currencies(&mut self, amounts: impl IntoIterator<Item = (String, i64)>, collecting: (i64, i64)) -> io::Result<()> {
+        for (name, amount) in amounts {
+            *self.currencies.entry(name).or_insert(0) += amount;
+        }
+        self.resource_collecting = Some(collecting);
+        self.save()
+    }
+
+    /// When the account last collected its Holiday Ops resources: the game day, then the
+    /// time, in seconds since the epoch.
+    pub fn resource_collecting(&self) -> Option<(i64, i64)> {
+        self.resource_collecting
+    }
+
+    /// How much of a dynamic currency the account has.
+    pub fn currency(&self, name: &str) -> i64 {
+        self.currencies.get(name).copied().unwrap_or(0)
+    }
+
+    /// Take the first amount of a currency off the account and give it the second amount of
+    /// another, in one save. Nothing checks the balance: the caller did.
+    pub fn exchange_currencies(&mut self, spent: (&str, i64), received: (&str, i64)) -> io::Result<()> {
+        *self.currencies.entry(spent.0.to_string()).or_insert(0) -= spent.1;
+        *self.currencies.entry(received.0.to_string()).or_insert(0) += received.1;
+        self.save()
+    }
+
+    /// Give the account this much more of a currency.
+    pub fn add_currency(&mut self, name: &str, amount: i64) -> io::Result<()> {
+        *self.currencies.entry(name.to_string()).or_insert(0) += amount;
+        self.save()
+    }
+
+    /// The id of the experience bonus the account chose, if it did.
+    pub fn xp_bonus_choice(&self) -> Option<i64> {
+        self.xp_bonus_choice
+    }
+
+    /// Keep the id of the experience bonus the account chose.
+    pub fn set_xp_bonus_choice(&mut self, choice: i64) -> io::Result<()> {
+        self.xp_bonus_choice = Some(choice);
+        self.save()
     }
 
     // -- The item stock --
@@ -452,6 +649,34 @@ impl AccountState {
 
     }
 
+    /// The `dynamicCurrencies` of the account's cache: how much of each it has.
+    pub fn currencies_data(&self) -> Value {
+        Value::Dict(self.currencies.iter()
+            .map(|(name, &amount)| (Value::from(name.as_str()), Value::from(amount)))
+            .collect())
+    }
+
+    /// The `intUserSettings` of the account's sync.
+    pub fn user_settings_data(&self) -> Value {
+        Value::Dict(self.user_settings.iter()
+            .map(|(&key, &value)| (Value::from(key), Value::from(value)))
+            .collect())
+    }
+
+    /// The `tokens` of the account's sync: each token's name, then its expiry and count.
+    /// These are the tokens granted, and the standing ones, which the account always holds.
+    pub fn tokens_data(&self, standing: &[&str]) -> Value {
+
+        let standing_expiry = now() + TOKEN_LIFETIME;
+        let standing = standing.iter().map(|&name| (name, standing_expiry));
+        let granted = self.tokens.iter().map(|(name, &expiry)| (name.as_str(), expiry));
+
+        Value::Dict(standing.chain(granted)
+            .map(|(name, expiry)| (Value::from(name), wgtk::pickle!(((expiry), 1))))
+            .collect())
+
+    }
+
     /// Write it to its file, if it has one.
     fn save(&self) -> io::Result<()> {
 
@@ -470,6 +695,23 @@ impl AccountState {
                 .collect::<serde_json::Map<_, _>>(),
             "researched": self.researched,
             "bought_vehicles": self.bought_vehicles,
+            "user_settings": self.user_settings.iter()
+                .map(|(key, value)| (key.to_string(), json!(value)))
+                .collect::<serde_json::Map<_, _>>(),
+            "tokens": self.tokens,
+            "hangar_name_mask": self.hangar_name_mask,
+            "object_levels": self.object_levels.iter()
+                .map(|(key, level)| (key.to_string(), json!(level)))
+                .collect::<serde_json::Map<_, _>>(),
+            "hung_toys": self.hung_toys.iter()
+                .map(|(key, toy)| (key.to_string(), json!(toy)))
+                .collect::<serde_json::Map<_, _>>(),
+            "seen_toys": self.seen_toys.iter()
+                .map(|(key, toys)| (key.to_string(), json!(toys)))
+                .collect::<serde_json::Map<_, _>>(),
+            "currencies": self.currencies,
+            "resource_collecting": self.resource_collecting,
+            "xp_bonus_choice": self.xp_bonus_choice,
             "shared_loadout_stock": true,
             "item_stock": self.item_stock.iter()
                 .map(|(key, count)| (key.to_string(), json!(count)))
@@ -505,6 +747,11 @@ impl AccountState {
 
     }
 
+}
+
+/// The time now, in seconds since the epoch.
+fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
 }
 
 /// Bytes as lowercase hexadecimal text, which the state file keeps outfits as.

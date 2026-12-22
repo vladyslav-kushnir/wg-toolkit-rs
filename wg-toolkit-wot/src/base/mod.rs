@@ -51,7 +51,7 @@ use wgtk::app::base;
 use wgtk::pxml;
 
 use crate::game::account_commands::{
-    token_type, CMD_DEQUEUE_FROM_BATTLE_QUEUE, CMD_ENQUEUE_IN_BATTLE_QUEUE, CMD_LOG_CLIENT_XMPP_EVENTS,
+    token_type, CMD_ADD_INT_USER_SETTINGS, CMD_GET_SINGLE_TOKEN, CMD_DEQUEUE_FROM_BATTLE_QUEUE, CMD_ENQUEUE_IN_BATTLE_QUEUE, CMD_LOG_CLIENT_XMPP_EVENTS,
     CMD_PRB_ASSIGN, CMD_PRB_CH_ARENA, CMD_PRB_CH_ARENAVOIP, CMD_PRB_CH_COMMENT, CMD_PRB_CH_ROUND, CMD_PRB_JOIN, CMD_PRB_KICK,
     CMD_PRB_LEAVE, CMD_PRB_NOT_READY, CMD_PRB_OPEN, CMD_PRB_READY, CMD_PRB_SWAP_TEAM, CMD_PRB_TEAM_NOT_READY, CMD_PRB_TEAM_READY,
     CMD_REQ_PREBATTLES, CMD_REQ_QUEUE_INFO, CMD_REQ_SERVER_STATS, CMD_RESET_SESSION_STAT, CMD_SET_ACTIVE_VEH_SEASON, CMD_SYNC_DATA,
@@ -104,6 +104,8 @@ use messenger::{BattleChannel, ChatReceiver};
 use garage::account::{self, Garage};
 use garage::state::AccountState;
 use garage::setup_group::SetupGroup;
+use garage::holiday_ops;
+use garage::event::Events;
 use map::{MapId, MapModes, MapRegistry};
 use garage::player::Player;
 use ballistics::gun::Gun;
@@ -111,6 +113,7 @@ use debug::DebugChannels;
 use garage::shop::Shop;
 
 pub use advertise::AdvertiseRule;
+pub use garage::event::{ActiveEvent, EventState, CHRISTMAS_DEFAULT_HANGAR};
 pub use debug::DebugChannel;
 
 
@@ -372,6 +375,16 @@ impl BaseThread {
             "Set up the battles",
         );
         
+        let events = Events::new(&args.active_event, args.christmas_state, args.christmas_days, &args.christmas_hangar);
+
+        info!(
+            active_event = ?args.active_event,
+            christmas_state = ?args.christmas_state,
+            christmas_days = args.christmas_days,
+            christmas_hangar = args.christmas_hangar,
+            "Set up the events",
+        );
+
         let state = AccountState::load(args.state_file.as_deref())
             .map_err(|e| format!("Failed to read the account's kept state: {e}"))?;
 
@@ -389,7 +402,7 @@ impl BaseThread {
 
         info!("Read the tech tree, which starts with {} vehicles, in {:.1?}", tech_tree.roots().len(), start.elapsed());
 
-        let garage = Garage::new(&fs, &vehicles, state, Arc::new(tech_tree), &prices)
+        let garage = Garage::new(&fs, &vehicles, events, state, Arc::new(tech_tree), &prices)
             .map_err(|e| format!("Failed to create the account: {e}"))?
             .with_setup_switching(args.setup_switching);
 
@@ -1256,7 +1269,7 @@ impl BaseThread {
             name: player.name.clone(),
             incarnationID: ACCOUNT_SESSIONS,
             requiredVersion_2420: self.required_version.clone(),
-            initialServerSettings: server_settings(self.garage.setup_switching()),
+            initialServerSettings: server_settings(self.garage.events(), self.garage.setup_switching()),
         }
     }
 
@@ -1534,6 +1547,149 @@ impl BaseThread {
                     Err(refusal) => Err(refusal),
                 };
                 self.answer_garage_request(client, account, request_id, "a customization grant", outcome)?;
+            }
+            // `[key, value, ...]` of the settings to set, kept for the next sessions too.
+            schema::AccountBase::DoCmdIntArr { request_id, cmd: CMD_ADD_INT_USER_SETTINGS, args: settings, .. } => {
+                let settings = settings.chunks_exact(2)
+                    .map(|pair| (i64::from(pair[0]), i64::from(pair[1])))
+                    .collect::<Vec<_>>();
+                self.garage.state_mut().set_user_settings(settings.iter().copied())?;
+                let settings = settings.into_iter().map(|(key, value)| (PickleValue::from(key), PickleValue::from(value)));
+                self.update(client, account, [("intUserSettings", PickleValue::Dict(settings.collect()))])?;
+                self.app.entity(account)?.onCmdResponse(request_id, RES_SUCCESS, String::new())?;
+            }
+            // The mask of the hangar name the account chooses, kept for the next sessions.
+            schema::AccountBase::DoCmdInt { request_id, cmd: holiday_ops::CMD_SET_HANGAR_NAME_MASK, arg: mask } => {
+                if holiday_ops::is_hangar_name_mask_valid(mask) {
+                    self.garage.state_mut().set_hangar_name_mask(mask)?;
+                    self.update(client, account, [("holidayOps", wgtk::pickle!({"hangarNameMask": mask}))])?;
+                    info!(%client, mask, "Changed the hangar name");
+                    self.app.entity(account)?.onCmdResponse(request_id, RES_SUCCESS, String::new())?;
+                } else {
+                    info!(%client, mask, "Refused a hangar name: it is not one of the lists");
+                    self.app.entity(account)?.onCmdResponse(request_id, RES_WRONG_ARGS, String::new())?;
+                }
+            }
+            // The name of the customization object the account raises one level: it is
+            // free for now, and kept for the next sessions.
+            schema::AccountBase::DoCmdStr { request_id, cmd: holiday_ops::CMD_UPGRADE_OBJECT_LEVEL, arg: object } => {
+                if let Some(upgrade) = self.garage.upgrade_object(&object)? {
+                    let mut diff = upgrade.diff();
+                    if upgrade.token_granted() {
+                        diff.push(("tokens", self.garage.tokens_data()));
+                    }
+                    self.update(client, account, diff)?;
+                    info!(%client, object, "Upgraded an object");
+                    self.app.entity(account)?.onCmdResponseExt(request_id, RES_SUCCESS, String::new(), Pickle(upgrade.ext()))?;
+                    // The toys of locked slots, seen at once, come after the new toys that
+                    // start the client's animation.
+                    // DIAGNOSTIC: disabled, the second update seems to stall the animation.
+                    // if let Some(seen_diff) = upgrade.seen_diff() {
+                    //     self.update(client, account, seen_diff)?;
+                    // }
+                } else {
+                    info!(%client, object, "Refused an object upgrade: unknown or at its highest level");
+                    self.app.entity(account)?.onCmdResponse(request_id, RES_WRONG_ARGS, String::new())?;
+                }
+            }
+            // The id of the slot and of the toy to hang in it, or `-1` to empty the slot.
+            schema::AccountBase::DoCmdInt2 { request_id, cmd: holiday_ops::CMD_HANG_TOY, arg0: slot_id, arg1: toy_id } => {
+                if let Some(diff) = self.garage.hang_toy(slot_id, toy_id)? {
+                    self.update(client, account, diff)?;
+                    info!(%client, slot_id, toy_id, "Hung a toy");
+                    self.app.entity(account)?.onCmdResponse(request_id, RES_SUCCESS, String::new())?;
+                } else {
+                    info!(%client, slot_id, toy_id, "Refused to hang a toy: the slot is not open or does not offer it");
+                    self.app.entity(account)?.onCmdResponse(request_id, RES_WRONG_ARGS, String::new())?;
+                }
+            }
+            // The id of the slot whose toys the client showed, which clears their "new" marks.
+            schema::AccountBase::DoCmdInt { request_id, cmd: holiday_ops::CMD_SEE_TOYS, arg: slot_id } => {
+                if let Some(diff) = self.garage.see_toys(slot_id)? {
+                    self.update(client, account, diff)?;
+                }
+                self.app.entity(account)?.onCmdResponse(request_id, RES_SUCCESS, String::new())?;
+            }
+            // The day's resources, which the client counts for itself, are added to its balance.
+            schema::AccountBase::DoCmdInt { request_id, cmd: holiday_ops::CMD_COLLECT_RESOURCES, .. } => {
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+                if let Some(diff) = self.garage.collect_resources(now)? {
+                    self.update(client, account, diff)?;
+                    info!(%client, "Collected the resources");
+                    self.app.entity(account)?.onCmdResponse(request_id, RES_SUCCESS, String::new())?;
+                } else {
+                    info!(%client, "Refused to collect the resources: already collected today");
+                    self.app.entity(account)?.onCmdResponse(request_id, RES_FAILURE, String::new())?;
+                }
+            }
+            // The indexes of the resource given and of the one received, then the amount given.
+            schema::AccountBase::DoCmdInt3 { request_id, cmd: holiday_ops::CMD_CONVERT_RESOURCES, arg0: from_index, arg1: to_index, arg2: amount } => {
+                match self.garage.convert_resources(from_index, to_index, amount)? {
+                    Ok(diff) => {
+                        self.update(client, account, diff)?;
+                        info!(%client, from_index, to_index, amount, "Converted resources");
+                        self.app.entity(account)?.onCmdResponse(request_id, RES_SUCCESS, String::new())?;
+                    }
+                    Err(refusal) => {
+                        info!(%client, from_index, to_index, amount, "Refused to convert resources: {}", refusal.reason());
+                        self.app.entity(account)?.onCmdResponse(request_id, refusal.result(), refusal.reason().to_string())?;
+                    }
+                }
+            }
+            // The amount, then the index of the resource: the developer command.
+            schema::AccountBase::DoCmdInt2 { request_id, cmd: holiday_ops::CMD_ADD_RESOURCES_DEV, arg0: amount, arg1: index } => {
+                match self.garage.add_resources(amount, index)? {
+                    Ok(diff) => {
+                        self.update(client, account, diff)?;
+                        info!(%client, amount, index, "Added resources");
+                        self.app.entity(account)?.onCmdResponse(request_id, RES_SUCCESS, String::new())?;
+                    }
+                    Err(refusal) => {
+                        info!(%client, amount, index, "Refused to add resources: {}", refusal.reason());
+                        self.app.entity(account)?.onCmdResponse(request_id, refusal.result(), refusal.reason().to_string())?;
+                    }
+                }
+            }
+            // The id of the experience bonus the account chooses, which the client shows from
+            // its synced `xpBonusChoice`.
+            schema::AccountBase::DoCmdInt { request_id, cmd: holiday_ops::CMD_CHOOSE_XP_BONUS, arg: choice } => {
+                if let Some(diff) = self.garage.choose_xp_bonus(choice)? {
+                    self.update(client, account, diff)?;
+                    info!(%client, choice, "Chose an experience bonus");
+                    self.app.entity(account)?.onCmdResponse(request_id, RES_SUCCESS, String::new())?;
+                } else {
+                    info!(%client, choice, "Refused an experience bonus: the id is negative");
+                    self.app.entity(account)?.onCmdResponse(request_id, RES_WRONG_ARGS, String::new())?;
+                }
+            }
+            // Toys are owned by the levels of the objects, so there are none to add.
+            schema::AccountBase::DoCmdIntArr { request_id, cmd: holiday_ops::CMD_ADD_TOYS_DEV, .. } => {
+                info!(%client, "Refused to add toys: the toys follow the levels of the objects");
+                self.app.entity(account)?.onCmdResponse(request_id, RES_FAILURE, String::new())?;
+            }
+            // Holiday Ops commands whose features are not built yet: answered as failed, so
+            // the client does not wait for them.
+            schema::AccountBase::DoCmdInt2 { request_id, cmd: holiday_ops::CMD_SELECT_DISCOUNT, .. } |
+            schema::AccountBase::DoCmdInt3 { request_id, cmd: holiday_ops::CMD_BUY_MARKETPLACE_ITEM, .. } |
+            schema::AccountBase::DoCmdInt2 { request_id, cmd: holiday_ops::CMD_BUY_GIFT_MACHINE_COINS, .. } |
+            schema::AccountBase::DoCmdInt { request_id, cmd: holiday_ops::CMD_GET_PIGGY_BANK_REWARDS, .. } |
+            schema::AccountBase::DoCmdInt { request_id, cmd: holiday_ops::CMD_BUY_SACK_LEVEL, .. } => {
+                info!(%client, name, "Refused a Holiday Ops request: it is not supported yet");
+                self.app.entity(account)?.onCmdResponse(request_id, RES_FAILURE, String::new())?;
+            }
+            // The name of a token the client asks to be granted: only those we know
+            // are, the others being refused.
+            schema::AccountBase::DoCmdStr { request_id, cmd: CMD_GET_SINGLE_TOKEN, arg: token } => {
+                if token == holiday_ops::HANGAR_NAME_SET_TOKEN {
+                    self.garage.state_mut().grant_token(&token)?;
+                    let tokens = self.garage.tokens_data();
+                    self.update(client, account, [("tokens", tokens)])?;
+                    info!(%client, token, "Granted a token");
+                    self.app.entity(account)?.onCmdResponse(request_id, RES_SUCCESS, String::new())?;
+                } else {
+                    info!(%client, token, "Refused a token: it is not one we grant");
+                    self.app.entity(account)?.onCmdResponse(request_id, RES_FAILURE, String::new())?;
+                }
             }
             schema::AccountBase::DoCmdInt3 { cmd: CMD_REQ_QUEUE_INFO, .. } => {
                 let classes = self.enqueued.values()
@@ -2262,8 +2418,12 @@ fn postmortem_settings() -> PickleValue {
 /// required fields, else reading them raises: they are the captured server's, without
 /// their optional fields and with empty lists. Story mode, fort rush, the Grinch event
 /// and the newbie hints (accounts have no battles yet) are disabled, and the dates are
-/// the captured ones.
-fn server_settings(setup_switching: bool) -> Pickle {
+/// the captured ones. Holiday Ops resource markers in the New Year hangar need numeric
+/// start and end times even when the event is inactive, so then its window is already
+/// over, else it is the running event's.
+fn server_settings(events: &Events, setup_switching: bool) -> Pickle {
+
+    let holiday_ops_window = events.holiday_ops_window();
 
     let mut settings = wgtk::pickle!({
         "file_server": {},
@@ -2271,7 +2431,7 @@ fn server_settings(setup_switching: bool) -> Pickle {
         "regional_settings": {
             "starting_day_of_a_new_week": 0,
             "starting_time_of_a_new_day": (4 * 3600),
-            "starting_time_of_a_new_game_day": (4 * 3600),
+            "starting_time_of_a_new_game_day": (holiday_ops::GAME_DAY_START),
         },
         "armor_flashlight_config": {"enabled": true},
         "armor_inspector_config": {"enabled": true},
@@ -2313,7 +2473,7 @@ fn server_settings(setup_switching: bool) -> Pickle {
         "halloween_bestiary_config": {"enemies": {"enemy": []}},
         "halloween_gsw_config": {"cards": {"card": []}},
         "halloween_loot_config": {"loot": []},
-        "ho_config": {"general_config": {"atmosphereLevelLimits": []}},
+        "ho_config": (holiday_ops::config(holiday_ops_window)),
         "newbie_battle_hints_config": {"enabled": false},
         "newbie_prebattle_hints_config": {"enabled": false, "hintDisplayCount": 2},
         "oit_availability_config": {},
@@ -2354,6 +2514,11 @@ fn server_settings(setup_switching: bool) -> Pickle {
         "isTrainingBattleEnabled": true,
         "weekly_quests_config": {"enabled": true, "rerollTimeout": 14400},
     });
+
+    // The Large Boxes' entry point of the hangar, while the Christmas event runs.
+    if let (Some(window), PickleValue::Dict(entries)) = (events.lootbox_window(), &mut settings) {
+        entries.extend(holiday_ops::lootbox_settings(window));
+    }
 
     // Post-progression, with the two features that switch setups only: it is what lets a
     // vehicle with a tree offer them. No vehicle is forbidden, none rented is enabled.
@@ -2545,7 +2710,7 @@ mod tests {
 
     /// The entries of the server settings, with setup switching on or off.
     fn settings_entries(setup_switching: bool) -> BTreeMap<PickleValue, PickleValue> {
-        match server_settings(setup_switching).0 {
+        match server_settings(&Events::default(), setup_switching).0 {
             PickleValue::Dict(entries) => entries,
             other => panic!("not a dict: {other:?}"),
         }

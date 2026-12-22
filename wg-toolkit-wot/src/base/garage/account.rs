@@ -56,9 +56,12 @@ use super::device_request::DeviceRequest;
 use super::fitting_rules::FittingRules;
 use super::vehicle_setups::VehicleSetups;
 use super::removal_cost::RemovalCost;
+use super::toy_catalog::ToyCatalog;
 use super::setup_group::SetupGroup;
 use super::state::AccountState;
 use super::refusal::Refusal;
+use super::holiday_ops;
+use super::event::Events;
 use super::shop;
 
 
@@ -119,8 +122,12 @@ pub struct Garage {
     /// Its vehicles, whose inventory ids are their indices from 1: those the server's
     /// configuration gives, then those the account bought, in the order it bought them.
     pub vehicles: Vec<GarageVehicle>,
+    /// The events running, see [`Events`].
+    events: Events,
     /// What it keeps from one session to the next, see [`AccountState`].
     state: AccountState,
+    /// The decorations of Holiday Ops and the slots they hang in.
+    toy_catalog: ToyCatalog,
     /// What its vehicles let it research, and the vehicles that start the trees.
     tech_tree: Arc<TechTree>,
     /// The price of each vehicle.
@@ -277,11 +284,12 @@ struct DevicePlan {
 
 impl Garage {
 
-    /// An account with the given vehicles and those it bought, and its kept state.
-    /// `prices` tell what the vehicles cost.
+    /// An account with the given vehicles, in a world where these events run, with this
+    /// kept state, and those it bought. `prices` tell what the vehicles cost.
     pub fn new(
         fs: &ResFilesystem,
         vehicle_defs: &[VehicleDef],
+        events: Events,
         state: AccountState,
         tech_tree: Arc<TechTree>,
         prices: &ItemPrices,
@@ -332,7 +340,9 @@ impl Garage {
 
         Ok(Self {
             vehicles,
+            events,
             state,
+            toy_catalog: ToyCatalog::load(fs)?,
             tech_tree,
             vehicle_prices,
             vehicles_not_in_shop,
@@ -360,9 +370,94 @@ impl Garage {
         self.setup_switching
     }
 
+    /// The events running.
+    pub fn events(&self) -> &Events {
+        &self.events
+    }
+
+    /// What it keeps from one session to the next.
+    pub fn state_mut(&mut self) -> &mut AccountState {
+        &mut self.state
+    }
+
     /// A vehicle, by inventory id.
     pub fn vehicle(&self, vehicle_id: i64) -> Option<&GarageVehicle> {
         self.vehicles.get(usize::try_from(vehicle_id).ok()?.checked_sub(1)?)
+    }
+
+    /// The `tokens` of the account's sync: those it was granted, and the ones it always holds.
+    pub fn tokens_data(&self) -> Value {
+        self.state.tokens_data(&holiday_ops::standing_tokens(&self.state))
+    }
+
+    /// Raise the Holiday Ops customization object of this name one level, and give what it
+    /// changed, if the object was raised.
+    pub fn upgrade_object(&mut self, name: &str) -> io::Result<Option<holiday_ops::ObjectUpgrade>> {
+        holiday_ops::upgrade_object(&mut self.state, &self.toy_catalog, name)
+    }
+
+    /// Mark the Holiday Ops toys of a decoration slot as seen, and give the diff of the
+    /// account's sync it makes, if the slot is open.
+    pub fn see_toys(&mut self, slot_id: i64) -> io::Result<Option<Vec<(&'static str, Value)>>> {
+        let changed = holiday_ops::see_toys(&mut self.state, &self.toy_catalog, slot_id)?;
+        Ok(changed.map(|changed| vec![("holidayOps", changed)]))
+    }
+
+    /// Hang a Holiday Ops toy in a decoration slot, by their ids, and give the diff of the
+    /// account's sync it makes, if the toy was hung.
+    pub fn hang_toy(&mut self, slot_id: i64, toy_id: i64) -> io::Result<Option<Vec<(&'static str, Value)>>> {
+        let changed = holiday_ops::hang_toy(&mut self.state, &self.toy_catalog, slot_id, toy_id)?;
+        Ok(changed.map(|changed| vec![("holidayOps", changed)]))
+    }
+
+    /// Collect the day's Holiday Ops resources, at this time in seconds since the epoch, and
+    /// give the diff of the account's sync it makes, if there was something to collect.
+    pub fn collect_resources(&mut self, now: i64) -> io::Result<Option<Vec<(&'static str, Value)>>> {
+
+        let event_start = self.events.holiday_ops_window().0;
+        let Some(_) = holiday_ops::collect_resources(&mut self.state, event_start, now)? else { return Ok(None) };
+
+        Ok(Some(vec![
+            ("holidayOps", wgtk::pickle!({"resourceCollecting": (holiday_ops::resource_collecting_data(&self.state))})),
+            ("cache", wgtk::pickle!({"dynamicCurrencies": (self.state.currencies_data())})),
+        ]))
+
+    }
+
+    /// Convert this amount of the Holiday Ops resource at the first index into the one at the
+    /// second, and give the diff of the account's sync it makes, if it was converted.
+    pub fn convert_resources(&mut self, from_index: i64, to_index: i64, amount: i64) -> io::Result<Result<Vec<(&'static str, Value)>, Refusal>> {
+
+        if let Err(refusal) = holiday_ops::convert_resources(&mut self.state, from_index, to_index, amount)? {
+            return Ok(Err(refusal));
+        }
+
+        Ok(Ok(vec![self.currencies_diff()]))
+
+    }
+
+    /// Give the account this amount of the Holiday Ops resource at this index, the
+    /// developer command, and give the diff of the account's sync it makes, if it was given.
+    pub fn add_resources(&mut self, amount: i64, index: i64) -> io::Result<Result<Vec<(&'static str, Value)>, Refusal>> {
+
+        if let Err(refusal) = holiday_ops::add_resources(&mut self.state, amount, index)? {
+            return Ok(Err(refusal));
+        }
+
+        Ok(Ok(vec![self.currencies_diff()]))
+
+    }
+
+    /// Keep the Holiday Ops experience bonus the account chose, and give the diff of the
+    /// account's sync it makes, if the choice was valid.
+    pub fn choose_xp_bonus(&mut self, choice: i64) -> io::Result<Option<Vec<(&'static str, Value)>>> {
+        let changed = holiday_ops::choose_xp_bonus(&mut self.state, choice)?;
+        Ok(changed.map(|changed| vec![("holidayOps", changed)]))
+    }
+
+    /// The diff of the account's sync that gives the balance of each Holiday Ops resource.
+    fn currencies_diff(&self) -> (&'static str, Value) {
+        ("cache", wgtk::pickle!({"dynamicCurrencies": (self.state.currencies_data())}))
     }
 
     /// Research the item at this index of a vehicle's research, as the client numbers
@@ -1928,7 +2023,11 @@ impl Garage {
             "stats": (self.stats()),
             "economics": (self.economics()),
             "potapovQuests": (potapov_quests()),
-            "cache": (cache()),
+            "cache": (cache(self.state.currencies_data())),
+            ("eventsData", "_r"): (self.events.data()?),
+            "intUserSettings": (self.state.user_settings_data()),
+            "tokens": (self.tokens_data()),
+            "holidayOps": (holiday_ops::account_data(&self.state, &self.toy_catalog)),
         }))
     }
 
@@ -2324,7 +2423,7 @@ fn potapov_quests() -> Value {
 
 /// What the client caches of the account's state on the server, notably that it may
 /// spend its money.
-fn cache() -> Value {
+fn cache(dynamic_currencies: Value) -> Value {
     wgtk::pickle!({
         "isResourcesConsumptionAllowed": true,
         "isEmergencyModeEnabled": false,
@@ -2335,7 +2434,7 @@ fn cache() -> Value {
         "clanFortState": 0,
         "clanMembers": {},
         "comp7": {"isOnline": false, "qualification": {"battles": [], "state": "in_progress"}},
-        "dynamicCurrencies": {},
+        "dynamicCurrencies": (dynamic_currencies),
         "entitlements": {},
         "gameRestrictions": {"payment": {}, "privateChat": {}, "publicChat": {}, "session": {}, "settings": {}},
         "giftsData": {"isReady": false},
@@ -2430,7 +2529,7 @@ mod tests {
         let _ = fs::remove_file(&path);
 
         let state = AccountState::load(Some(&path)).unwrap();
-        let mut garage = Garage::new(&fs, &[], state, Arc::clone(&tech_tree), &prices).unwrap();
+        let mut garage = Garage::new(&fs, &[], Events::default(), state, Arc::clone(&tech_tree), &prices).unwrap();
 
         // The first vehicles of the trees are unlocked, but not owned.
         let unlocks = garage.unlocks();
@@ -2481,7 +2580,7 @@ mod tests {
 
         // A later session finds it all again.
         let state = AccountState::load(Some(&path)).unwrap();
-        let later = Garage::new(&fs, &[], state, tech_tree, &prices).unwrap();
+        let later = Garage::new(&fs, &[], Events::default(), state, tech_tree, &prices).unwrap();
         assert_eq!(later.vehicles.len(), 1);
         assert_eq!(later.vehicles[0].descr.int_descr(), next);
         assert_eq!(later.unlocks(), garage.unlocks());
@@ -2526,7 +2625,7 @@ mod tests {
         let _ = fs::remove_file(&path);
 
         let state = AccountState::load(Some(&path)).unwrap();
-        let mut garage = Garage::new(&fs, std::slice::from_ref(&def), state, Arc::clone(&tech_tree), &prices).unwrap();
+        let mut garage = Garage::new(&fs, std::slice::from_ref(&def), Events::default(), state, Arc::clone(&tech_tree), &prices).unwrap();
 
         // A new vehicle carries its default shells, and tells so in the inventory.
         let default_shells = garage.vehicles[0].setups.shells().to_vec();
@@ -2715,7 +2814,7 @@ mod tests {
 
         // A later session finds the stock, the shells, the settings and the balances.
         let state = AccountState::load(Some(&path)).unwrap();
-        let later = Garage::new(&fs, std::slice::from_ref(&def), state, tech_tree, &prices).unwrap();
+        let later = Garage::new(&fs, std::slice::from_ref(&def), Events::default(), state, tech_tree, &prices).unwrap();
         assert_eq!(later.vehicles[0].setups, garage.vehicles[0].setups);
         assert_eq!(later.vehicles[0].battle_ammo(), garage.vehicles[0].battle_ammo());
         assert_eq!(later.state.item_stock().collect::<Vec<_>>(), garage.state.item_stock().collect::<Vec<_>>());
@@ -2744,7 +2843,7 @@ mod tests {
         let _ = fs::remove_file(&path);
 
         let state = AccountState::load(Some(&path)).unwrap();
-        let garage = Garage::new(&fs, std::slice::from_ref(&def), state, tech_tree, &prices).unwrap();
+        let garage = Garage::new(&fs, std::slice::from_ref(&def), Events::default(), state, tech_tree, &prices).unwrap();
 
         Some((garage, fs, path))
 
@@ -2757,7 +2856,7 @@ mod tests {
         let state = AccountState::load(Some(path)).unwrap();
         let prices = ItemPrices::load(fs).unwrap();
 
-        Garage::new(fs, std::slice::from_ref(&def), state, Arc::clone(&garage.tech_tree), &prices).unwrap()
+        Garage::new(fs, std::slice::from_ref(&def), Events::default(), state, Arc::clone(&garage.tech_tree), &prices).unwrap()
 
     }
 
@@ -3270,7 +3369,7 @@ mod tests {
 
         let state = AccountState::load(path).unwrap();
 
-        Garage::new(fs, &defs, state, tech_tree, &prices).unwrap().with_setup_switching(enabled)
+        Garage::new(fs, &defs, Events::default(), state, tech_tree, &prices).unwrap().with_setup_switching(enabled)
 
     }
 
@@ -3548,7 +3647,7 @@ mod tests {
         let prices = ItemPrices::load(&fs).unwrap();
 
         let state = AccountState::load(None).unwrap();
-        let mut garage = Garage::new(&fs, &[], state, Arc::clone(&tech_tree), &prices).unwrap().with_setup_switching(true);
+        let mut garage = Garage::new(&fs, &[], Events::default(), state, Arc::clone(&tech_tree), &prices).unwrap().with_setup_switching(true);
 
         let root = tech_tree.roots().iter()
             .copied()
